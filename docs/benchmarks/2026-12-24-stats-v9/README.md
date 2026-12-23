@@ -25,8 +25,8 @@
 | 配方 | `page8-e2143de8c1` |
 | 引擎版本 | `henge-11.1.3-e2143de8c1` |
 | 引擎 SHA-256 | `ce0fedea046122eabc87193eb507f362034b226f7a42d7d4224917b8cbdf9e8a` |
-| APK SHA-256 | `91834395060df2170ab6491f87532f5645e74cb3715e054108dc4dd0c5084823` |
-| APK 大小 | 81,852,458 字节 |
+| APK SHA-256 | `2c5fec816ad3cfaca0b6ba3d39d746101c5820ae86878ed7bc81322bf7a7ef9f` |
+| APK 大小 | 81,852,580 字节 |
 | 包名 | `com.pxkf.qodroid.aurorajit` |
 | 签名 | Android Debug（v2），非发布签名 |
 
@@ -39,12 +39,21 @@
 - APK 内引擎与安装文件逐字节一致（SHA-256 相同）。
 - `HengeStatsParserTest` 5 项通过：主行、附加行、跨 chunk 缓冲、刷新间隔和 JSON/CSV 缺失值。
 
-## 未验证
+## 真机验证（MEIZU 21 / Android 16 / API 36）
 
-- MEIZU 21 未连接，未在真机运行 stats-v9，也没有 Windows 启动、应用启动、功耗或持续性能数据。
-- 连接的 emulator-5554 是 Android 9 / API 28，缺少 `memfd_create`（API 30），无法链接该引擎；没有把它当作验证结果。
+- 覆盖安装保留应用数据；签名与旧实验包一致（`03c83fe3...`），安装后版本 `2.0.7-AuroraJIT`。
+- 应用 UID 冒烟：TCG 与 Henge 均启动到 `AURORA_LINUX_ARM64_PID1_READY`；Henge 输出 `aurorajit: executed stats-v9 split-wx` 和 `aurora: guest-insns` 计数行。
+- 状态页“引擎性能计数器”在真机渲染；选择 2 秒后显示“重启虚拟机以应用新的采样间隔”，导出按钮可用。
+- 修复状态页轮询崩溃：`qemu.pid` 被删除时 `readPidFile()` 抛 `FileNotFoundException`，导致应用进程退出；现在缺失文件返回 null。重新构建并安装后状态页稳定。
+- 现有 `AuroraVM-Win11-ARM64-PE.img` 在新引擎上启动到 `AURORA_WINPE_ARM64_READY`：前一帧 107.3 s，就绪帧 115.3 s，2 vCPU / 2048 MiB / Henge；引擎 SHA-256 与安装包一致。
+- 手机上没有 Windows 10 ARM64 镜像，只有 Windows 11 ARM64 ISO 和 WinPE。UUP dump 可构建 Windows 10 22H2 ARM64 19045.7943，但需要数 GB 下载和长时间安装；本轮未启动该流程。
+
+## 仍未验证
+
 - 客户机 MIPS 是块入口估算，不能与硬件退休指令或 Windows 整机性能等同。
-- 新计数器没有改变翻译或执行路径，但尚未做 stats 开/关的 A/B 开销测量。
+- 新计数器没有改变翻译/执行路径，但尚未做 stats 开/关的 A/B 开销测量。
+- Windows 11 完整安装、桌面、应用启动、功耗和 30 分钟/2 小时稳定性仍未测。
+- 连接的 emulator-5554 是 Android 9 / API 28，缺少 `memfd_create`，不能运行该引擎；没有把它当作验证结果。
 
 ## 复现
 

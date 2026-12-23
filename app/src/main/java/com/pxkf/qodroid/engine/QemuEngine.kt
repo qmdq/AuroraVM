@@ -436,8 +436,12 @@ class QemuEngine @Inject constructor(
      * forked OR adopted, and independent of [Process.pid()] reflection — which
      * is not reachable on every Android release (the fork path's primary source).
      */
-    private fun readPidFile(): Int? =
+    private fun readPidFile(): Int? = runCatching {
+        // The launcher deletes the pid file on a normal exit. The Status page
+        // polls this while the VM is stopped, so a missing file is a normal
+        // "no emulator" answer, not an exception that kills the app process.
         qemuPidFile.readText().trim().toIntOrNull()?.takeIf { it > 0 }
+    }.getOrNull()
 
     private fun processCmdlineMatches(pid: Int, name: String): Boolean =
         try {

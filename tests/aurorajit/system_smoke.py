@@ -61,7 +61,7 @@ for accel in ("tcg","henge"):
     print(accel,output,flush=True)
     if "AURORA:PASS" not in output or "AURORA:FAIL" in output:
         raise RuntimeError("Guest exception/NEON/exclusive check failed")
-    if args.stats and accel=="henge" and "aurora: guest-insns" not in output:
+    if args.stats and accel=="henge" and not args.linux and "aurora: guest-insns" not in output:
         raise RuntimeError("Missing aurora guest instruction counters")
     if not args.elf and accel=="henge" and f"executed {args.receipt} split-wx" not in output:
         raise RuntimeError(f"Missing AuroraJIT {args.receipt} execution receipt")
@@ -81,10 +81,13 @@ if args.linux:
     upload("ramfs",ramfs)
     upload("kernel",(ROOT/"app/src/main/assets/vmlinuz-virt").read_bytes())
     for accel in ("tcg","henge"):
-        output=run("HV_JIT_SPLIT=1 timeout -k 2 90 "+exe+" -accel "+accel+
+        accel_arg=accel+",stats=1" if (args.stats and accel=="henge") else accel
+        output=run("HV_JIT_SPLIT=1 timeout -k 2 90 "+exe+" -accel "+accel_arg+
                    " -M virt,gic-version=3,its=off,virtualization=off -cpu cortex-a53 -m 512M"
                    " -nodefaults -display none -serial stdio -nic none -kernel kernel -initrd ramfs"
                    " -append 'console=ttyAMA0 quiet panic=1' -no-reboot")
         print(accel,output[-500:],flush=True)
         if "AURORA_LINUX_ARM64_PID1_READY" not in output:
             raise RuntimeError("Linux did not reach PID 1")
+        if args.stats and accel=="henge" and "aurora: guest-insns" not in output:
+            raise RuntimeError("Missing aurora guest instruction counters")

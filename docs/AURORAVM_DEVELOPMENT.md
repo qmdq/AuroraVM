@@ -294,8 +294,13 @@ lock wait and context switches remain unavailable and are shown as such.
 Build identity: recipe `page8-e2143de8c1`, engine
 `henge-11.1.3-e2143de8c1`, SHA-256
 `ce0fedea046122eabc87193eb507f362034b226f7a42d7d4224917b8cbdf9e8a`,
-APK `91834395060df2170ab6491f87532f5645e74cb3715e054108dc4dd0c5084823`.
+APK `2c5fec816ad3cfaca0b6ba3d39d746101c5820ae86878ed7bc81322bf7a7ef9f`.
 The engine and APK were rebuilt and checked (16 KiB alignment, v2 signature,
-APK payload hash), and the parser unit tests pass. No real-device run was
-possible in this session; the connected emulator is API 28 and cannot link
-`memfd_create`. See `docs/benchmarks/2026-12-24-stats-v9/README.md`.
+APK payload hash), and the parser unit tests pass. On MEIZU 21 the installed
+app-UID engine reached Linux PID 1 under TCG and Henge, printed the
+`stats-v9` receipt and the `aurora: guest-insns` line, rendered the counter
+panel, and booted the existing Windows 11 ARM64 WinPE image to
+`AURORA_WINPE_ARM64_READY` at 115.3 s (2 vCPU / 2048 MiB). A Status-screen
+crash was fixed: `readPidFile()` now returns null when `qemu.pid` is missing
+instead of throwing `FileNotFoundException`. See
+`docs/benchmarks/2026-12-24-stats-v9/README.md`.
