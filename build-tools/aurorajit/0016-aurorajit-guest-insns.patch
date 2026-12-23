@@ -1,0 +1,54 @@
+--- a/accel/henge/engine/core/machine.h
++++ b/accel/henge/engine/core/machine.h
+@@ -89,8 +89,12 @@
+ #define HV_MAX_CPUS 8
+ #endif
+ 
+ typedef struct HvStats {
+     uint64_t blocks, translations, block_flushes;
++    /* Guest instructions entered, estimated as block entries times block
++       length. Counted only while HV_STATS is enabled; not retired insns. */
++    uint64_t guest_insns;
++    uint64_t guest_insns_n[HV_MAX_CPUS];
+     uint64_t blocks_n[HV_MAX_CPUS]; /* per-CPU block executions (the 110:1 question) */
+     uint64_t vec_n[HV_MAX_CPUS];    /* per-CPU blocks that start inside the EL1 vector table */
+     uint64_t vec_bucket[16];        /* vector offsets 0x000..0x780, 0x80 apart */
+--- a/accel/henge/engine/core/dispatch.c
++++ b/accel/henge/engine/core/dispatch.c
+@@ -1368,5 +1368,14 @@
+             RATE(flush_ic), RATE(flush_full), m->nblocks, (double)m->jit.used * 4 / (1 << 20), (unsigned long long)s->flush_full, RATE(chained), RATE(ijc_fills) / 1e3, RATE(ijc_resets), cpu->el,
+             (unsigned long long)cpu->pc);
++    fprintf(stderr, "  aurora: guest-insns %.1fM/s (block-entry estimate)",
++            RATE(guest_insns) / 1e6);
++    for (int ci = 0; ci < m->ncpus && ci < HV_MAX_CPUS; ci++)
++        fprintf(stderr, " cpu%d %.1fM/s", ci,
++                (double)(s->guest_insns_n[ci] - last.guest_insns_n[ci]) / dt / 1e6);
++    fprintf(stderr, ", indirect %.0fK/s, translate-wait %.0fK/s %.1fms, translate %.1f us\n",
++            RATE(miss_kind[1]) / 1e3, RATE(tr_waits) / 1e3,
++            (double)(s->tr_wait_ticks - last.tr_wait_ticks) / 24000.0,
++            RATE(translations) > 0 ? (double)(s->translate_ticks - last.translate_ticks) / RATE(translations) / 24.0 : 0.0);
+     /* Why the full flushes happened: capacity (a bigger jit-mb helps) vs a
+        request (SMC / TLBI / region / knob: semantically required, a bigger
+        arena only makes each flush clear more). */
+@@ -2043,7 +2052,12 @@
+         cpu->exit_reason = HV_EXIT_BRANCH;
+         cpu->last_stub = 0;
+         cpu->icount++;
+         m->stats.blocks++;
++        if (m->stats_interval) {
++            unsigned ci = cpu->index < HV_MAX_CPUS ? cpu->index : 0;
++            m->stats.guest_insns += b->ninsns;
++            m->stats.guest_insns_n[ci] += b->ninsns;
++        }
+         if (m->stats_interval && cpu->index == 0 && (m->stats.blocks & 0xfff) == 0) print_stats(cpu, 0);
+         if (m->gen_checks && ((uint64_t)(b->code - m->jit.base) >= m->jit.used || b->jit_gen != __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)))
+             fprintf(stderr, "hengevm: cpu %u entering %p (rx+%llx, used %llx) for va %llx: block gen %u, now %u, maker %u\n", cpu->index, (void *)b->code, (unsigned long long)(b->code - m->jit.base) * 4, (unsigned long long)m->jit.used * 4, (unsigned long long)b->va, b->jit_gen, m->jit_gen, b->maker);
+@@ -2070,7 +2084,7 @@
+             static _Thread_local int aurora_reported;
+             if (!aurora_reported) {
+                 aurora_reported = 1;
+-                fprintf(stderr, "aurorajit: executed request-v8 split-wx\n");
++                fprintf(stderr, "aurorajit: executed stats-v9 split-wx\n");
+             }
+             if (inw && getenv("HENGE_AUTH_TRACE")) {
+                 static int n;

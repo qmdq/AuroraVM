@@ -120,6 +120,8 @@ class SettingsRepository @Inject constructor(
         val KEY_QEMU_DNS               = stringPreferencesKey("qemu_dns")
         val KEY_QEMU_TIME_SYNC         = booleanPreferencesKey("qemu_time_sync")
         val KEY_QEMU_ACCEL             = stringPreferencesKey("qemu_accel")
+        /** HengE counter interval in seconds: 0 = off, 1/2/5 = enabled. */
+        val KEY_HENGE_STATS_INTERVAL   = intPreferencesKey("henge_stats_interval")
         val KEY_QEMU_HIGHMEM           = booleanPreferencesKey("qemu_highmem")
         /** Share Downloads through virtiofs (vhost-user-fs) instead of virtio-9p.
          *  Requires the packaged virtiofsd daemon + guest WinFsp/viofs install. */
@@ -412,6 +414,8 @@ class SettingsRepository @Inject constructor(
      * henge also reaches ~79% of the host's own single-core score.
      */
     val qemuAccel            = pref(KEY_QEMU_ACCEL, "henge")
+    /** 0 keeps the engine counters off; 1/2/5 emits a stats block that often. */
+    val hengeStatsInterval   = pref(KEY_HENGE_STATS_INTERVAL, 0)
     val qemuHighmem          = pref(KEY_QEMU_HIGHMEM, true)
     val qemuVirtioFs         = pref(KEY_QEMU_VIRTIOFS, false)
     val qemuBindCores        = pref(KEY_QEMU_BIND_CORES, "")
@@ -620,6 +624,7 @@ class SettingsRepository @Inject constructor(
     suspend fun setQemuDns(value: String)                 = set(KEY_QEMU_DNS, value)
     suspend fun setQemuTimeSync(value: Boolean)           = set(KEY_QEMU_TIME_SYNC, value)
     suspend fun setQemuAccel(value: String)               = set(KEY_QEMU_ACCEL, value)
+    suspend fun setHengeStatsInterval(value: Int)        = set(KEY_HENGE_STATS_INTERVAL, value.coerceIn(0, 60))
     suspend fun setQemuTbSizeMb(value: Int)              = set(KEY_QEMU_TB_SIZE_MB, value)
     suspend fun setQemuHighmem(value: Boolean)           = set(KEY_QEMU_HIGHMEM, value)
     suspend fun setQemuVirtioFs(value: Boolean)          = set(KEY_QEMU_VIRTIOFS, value)
@@ -893,6 +898,7 @@ class SettingsRepository @Inject constructor(
     suspend fun getQemuDnsSnapshot()              = qemuDns.first()
     suspend fun getQemuTimeSyncSnapshot()         = qemuTimeSync.first()
     suspend fun getQemuAccelSnapshot()            = qemuAccel.first()
+    suspend fun getHengeStatsIntervalSnapshot()  = hengeStatsInterval.first()
     suspend fun getQemuTbSizeMbSnapshot()         = qemuTbSizeMb.first()
     suspend fun getQemuHighmemSnapshot()          = qemuHighmem.first()
     suspend fun getQemuVirtioFsSnapshot()         = qemuVirtioFs.first()

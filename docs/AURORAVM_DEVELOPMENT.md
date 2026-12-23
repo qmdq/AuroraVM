@@ -273,3 +273,29 @@ existing four-vCPU VM was left running unchanged.
 The subsequent WSL build resolved the earlier slirp and SDK issues.
 The APK and ARM64 app-UID checks passed. The ADPF probe alone establishes
 neither a production performance gain nor sustained Windows throughput.
+
+## Guest instruction counters and monitoring (2026-12-24)
+
+`0016-aurorajit-guest-insns.patch` adds `guest_insns` and per-vCPU
+`guest_insns_n` to the HengE dispatcher. The counter is incremented at block
+entry from the block's guest instruction count and only while
+`-accel henge,stats=N` is active, so a normal launch does not pay for it.
+The engine prints an `aurora:` line with the estimated guest instruction
+rate, per-vCPU rates, indirect branch misses, translation-lock waits and
+average translation latency. The execution receipt is now `stats-v9`.
+
+The app parses that block in `HengeStats.kt`, keeps the last 60 samples and
+shows a 60-second guest-MIPS curve plus JIT, MMU, interrupt, WFI and AOT
+counters on the Status screen. The interval is user-selectable (off/1/2/5 s)
+and applies after a VM restart. JSON and CSV exports contain counters only.
+Guest MIPS is a block-entry estimate, not retired instructions; TLB hit rate,
+lock wait and context switches remain unavailable and are shown as such.
+
+Build identity: recipe `page8-e2143de8c1`, engine
+`henge-11.1.3-e2143de8c1`, SHA-256
+`ce0fedea046122eabc87193eb507f362034b226f7a42d7d4224917b8cbdf9e8a`,
+APK `91834395060df2170ab6491f87532f5645e74cb3715e054108dc4dd0c5084823`.
+The engine and APK were rebuilt and checked (16 KiB alignment, v2 signature,
+APK payload hash), and the parser unit tests pass. No real-device run was
+possible in this session; the connected emulator is API 28 and cannot link
+`memfd_create`. See `docs/benchmarks/2026-12-24-stats-v9/README.md`.

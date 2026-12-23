@@ -921,6 +921,7 @@ class QemuEngine @Inject constructor(
             // Tell the launcher where to record QEMU's pid so a later app launch
             // can adopt a VM that survived an app-process death.
             qemuPidFile.delete()
+            EngineStatsCollector.reset()
             pb.environment()["PODROID_PIDFILE"] = qemuPidFile.absolutePath
             // libslirp's upstream resolver. Its Android build cannot read
             // /etc/resolv.conf (there is none), so the vendored copy takes the
@@ -1005,9 +1006,11 @@ class QemuEngine @Inject constructor(
                     while (isActive) {
                         val n = proc.errorStream.read(buf)
                         if (n < 0) break
-                        val chunk = String(buf, 0, n).trimEnd()
+                        val raw = String(buf, 0, n)
+                        val chunk = raw.trimEnd()
                         Log.d("PodroidVM-err", chunk.take(300))
                         recordStderr(chunk)
+                        EngineStatsCollector.accept(raw)
                         // Debug builds also mirror stderr to a file: on this
                         // device logcat's main buffer keeps almost nothing
                         // readable (logcat -g reported ~92 B), so the engine's
@@ -1660,9 +1663,13 @@ class QemuEngine @Inject constructor(
             // files/henge-debug.conf; release always uses the rule below.
             val jitMb = if (config.ramMb >= HENGE_BIG_ARENA_RAM_MB) HENGE_BIG_ARENA_MB else HENGE_ARENA_MB
             args += "-accel"; args += if (BuildConfig.DEBUG) {
-                HengeDebugConfig.read(context, jitMb).accelArg
+                val debug = HengeDebugConfig.read(context, jitMb)
+                // A debug conf stats interval wins; otherwise the in-app
+                // counter setting applies to the lab build as well.
+                val stats = if (debug.accelArg.contains(",stats=")) 0 else config.hengeStatsSeconds
+                HengeDebugConfig.accelArgFor(jitMb, stats)
             } else {
-                HengeDebugConfig.accelArgFor(jitMb, 0)
+                HengeDebugConfig.accelArgFor(jitMb, config.hengeStatsSeconds)
             }
         } else {
             args += "-accel"; args += "tcg,thread=${config.tcgThread},tb-size=$tbSizeMb"

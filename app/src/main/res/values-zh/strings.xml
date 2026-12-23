@@ -261,6 +261,38 @@
     <string name="status_perf_vm_cpu">虚拟机已用满分配给它的全部 vCPU。可关闭「省电模式」以提高 vCPU 数量。</string>
     <string name="status_perf_thermal">SoC 温度偏高，可能已触发降频。建议让手机散热，或预期持续性能下降。</string>
 
+    <!-- Aurora 引擎计数器：解析 HengE 的 stats 输出。 -->
+    <string name="status_engine_section">引擎性能计数器</string>
+    <string name="status_engine_disabled">引擎计数器未开启</string>
+    <string name="status_engine_disabled_hint">开启后，引擎会报告自身的 JIT、MMU 和中断活动。修改采样间隔需重启虚拟机后生效。</string>
+    <string name="status_engine_restart_hint">重启虚拟机以应用新的采样间隔。</string>
+    <string name="status_engine_interval_off">关闭</string>
+    <string name="status_engine_interval_1s">1 秒</string>
+    <string name="status_engine_interval_2s">2 秒</string>
+    <string name="status_engine_interval_5s">5 秒</string>
+    <string name="status_engine_guest_mips">客户机指令率（估算）</string>
+    <string name="status_engine_guest_mips_value">%1$s MIPS</string>
+    <string name="status_engine_blocks">基本块入口</string>
+    <string name="status_engine_translate">翻译任务</string>
+    <string name="status_engine_translate_latency">平均翻译延迟</string>
+    <string name="status_engine_cache">代码缓存</string>
+    <string name="status_engine_slow_mem">慢速内存访问</string>
+    <string name="status_engine_sysreg">系统寄存器访问</string>
+    <string name="status_engine_irq">中断 / 异常</string>
+    <string name="status_engine_tlb">TLB 刷新 / 重填遍历</string>
+    <string name="status_engine_ijc">间接分支缓存填充</string>
+    <string name="status_engine_idle">WFI 空闲</string>
+    <string name="status_engine_aot">AOT 缓存命中率</string>
+    <string name="status_engine_unavailable">引擎未报告</string>
+    <string name="status_engine_export">导出计数器（JSON/CSV）</string>
+    <string name="status_engine_export_empty">还没有可导出的引擎计数器</string>
+    <string name="status_engine_export_failed">导出失败：%1$s</string>
+    <string name="status_engine_export_chooser">分享性能计数器</string>
+    <string name="status_engine_graph_title">客户机指令率（估算）</string>
+    <string name="status_engine_graph_axis">最近 60 秒 · 新样本在右侧</string>
+    <string name="status_engine_per_cpu">vCPU %1$d：%2$s MIPS</string>
+    <string name="status_engine_vcpu">vCPU %1$d</string>
+
     <!-- Container backup -->
 
     <!-- Image export -->

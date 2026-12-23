@@ -6,8 +6,9 @@ parser=argparse.ArgumentParser()
 parser.add_argument("serial")
 parser.add_argument("--elf",help="Explicit local Android ELF for adb shell control")
 parser.add_argument("--linux",action="store_true",help="Also boot a diskless ARM64 Linux PID 1")
-parser.add_argument("--receipt", choices=("poll-qalign-v7","request-v8"), default="request-v8",
+parser.add_argument("--receipt", choices=("poll-qalign-v7","request-v8","stats-v9"), default="request-v8",
                     help="Expected AuroraJIT runtime marker in the installed lab APK")
+parser.add_argument("--stats",action="store_true",help="Enable henge,stats=1 and require the aurora guest-insns line")
 args=parser.parse_args()
 adb=["adb","-s",args.serial]
 package="com.pxkf.qodroid.aurorajit"
@@ -53,12 +54,15 @@ upload("smoke.bin",payload.read_bytes())
 print(run(exe+" --version"))
 print(run(exe+" -accel help"))
 for accel in ("tcg","henge"):
-    output=run("HV_JIT_SPLIT=1 timeout -k 2 12 "+exe+" -accel "+accel+
+    accel_arg=accel+",stats=1" if (args.stats and accel=="henge") else accel
+    output=run("HV_JIT_SPLIT=1 timeout -k 2 12 "+exe+" -accel "+accel_arg+
                " -M virt,gic-version=3 -cpu cortex-a53 -m 256M -nodefaults -display none"
                " -serial stdio -nic none -kernel smoke.bin")
     print(accel,output,flush=True)
     if "AURORA:PASS" not in output or "AURORA:FAIL" in output:
         raise RuntimeError("Guest exception/NEON/exclusive check failed")
+    if args.stats and accel=="henge" and "aurora: guest-insns" not in output:
+        raise RuntimeError("Missing aurora guest instruction counters")
     if not args.elf and accel=="henge" and f"executed {args.receipt} split-wx" not in output:
         raise RuntimeError(f"Missing AuroraJIT {args.receipt} execution receipt")
 

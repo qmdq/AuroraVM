@@ -563,6 +563,7 @@ class PodroidService : Service() {
                         qemuDns = settingsRepository.getQemuDnsSnapshot(),
                         qemuTimeSync = settingsRepository.getQemuTimeSyncSnapshot(),
                         qemuAccel = settingsRepository.getQemuAccelSnapshot(),
+                        hengeStatsSeconds = settingsRepository.getHengeStatsIntervalSnapshot(),
                         highmem = settingsRepository.getQemuHighmemSnapshot(),
                         soundCard = settingsRepository.getQemuSoundCardSnapshot(),
                         bindCores = settingsRepository.getQemuBindCoresSnapshot(),

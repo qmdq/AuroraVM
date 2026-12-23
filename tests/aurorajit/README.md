@@ -54,6 +54,8 @@ python tests/aurorajit/profile.py
 
 比较原始 Henge、v7 和 v8 时，在构建和运行基准前设置 `$env:AURORA_BENCH='v8'`，输出在 `build/bench-v8`。独立的 race 程序用链接器包装函数控制解锁后的发帖时序。原版与 v7 应复现错误页序，v8 必须正确。计时、APK 和整机程序不包含这些包装函数。旧版 APK 冒烟测试另加 `--receipt poll-qalign-v7`。
 
+stats-v9 引擎增加了客户机指令计数器。使用独立 ELF 验证时加 `--stats --receipt stats-v9`，脚本会启用 `-accel henge,stats=1` 并要求输出中出现 `aurora: guest-insns`。该计数是基本块入口估算，不是退休指令数。应用内可在“状态 → 引擎性能计数器”选择采样间隔并导出 JSON/CSV。
+
 ## 从自有 Windows 11 ARM64 ISO 重建
 
 在 Linux 或 WSL 使用 7-Zip、wimtools、mtools、dosfstools、gdisk。输出必须为新文件，临时目录需至少 4 GiB。只修改临时提取的 boot.wim，保留原 ISO。文件时间戳和 GPT 标识符会导致重建后的镜像哈希变化。

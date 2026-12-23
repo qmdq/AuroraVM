@@ -15,6 +15,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -27,6 +28,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
@@ -34,16 +36,21 @@ import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.pxkf.qodroid.R
 import com.pxkf.qodroid.engine.EngineSelection
+import com.pxkf.qodroid.engine.HengeStatsSnapshot
 import com.pxkf.qodroid.engine.RuntimeAccelerator
 import com.pxkf.qodroid.engine.VmState
 import com.pxkf.qodroid.util.Bottleneck
 import com.pxkf.qodroid.ui.components.AdaptiveContainer
+import com.pxkf.qodroid.ui.components.EngineStatsGraph
+import com.pxkf.qodroid.ui.components.PodroidChipColors
+import com.pxkf.qodroid.ui.components.PodroidGhostButton
 import com.pxkf.qodroid.ui.components.PodroidListRow
 import com.pxkf.qodroid.ui.components.PodroidSectionHeader
 import com.pxkf.qodroid.ui.components.PodroidTopBar
 import com.pxkf.qodroid.ui.components.VmLoadGraph
 import com.pxkf.qodroid.ui.theme.PodroidTokens
 import com.pxkf.qodroid.util.HostMetrics
+import java.util.Locale
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -54,6 +61,10 @@ fun StatusScreen(
     viewModel: StatusViewModel = hiltViewModel(),
 ) {
     val ui by viewModel.uiState.collectAsStateWithLifecycle()
+    val hengeStats by viewModel.hengeStats.collectAsStateWithLifecycle()
+    val statsHistory by viewModel.hengeStatsHistory.collectAsStateWithLifecycle()
+    val exportError by viewModel.exportError.collectAsStateWithLifecycle()
+    val context = LocalContext.current
     val metrics = ui.metrics
     val phoneRamUsedMb = (metrics.phoneTotalRamMb - metrics.phoneAvailRamMb).coerceAtLeast(0)
     val phoneStorageUsedGb = (metrics.phoneStorageTotalGb - metrics.phoneStorageAvailGb)
@@ -294,6 +305,150 @@ fun StatusScreen(
                     }
                 }
 
+                // Aurora engine counters. The engine only emits this block when
+                // the interval is non-zero, so an idle section explains the
+                // switch instead of showing a wall of zero-valued rows.
+                PodroidSectionHeader(stringResource(R.string.status_engine_section))
+                val interval = ui.hengeStatsInterval
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(PodroidTokens.Spacing.XS),
+                ) {
+                    for (seconds in listOf(0, 1, 2, 5)) {
+                        FilterChip(
+                            selected = interval == seconds,
+                            onClick = {
+                                viewModel.clearExportError()
+                                viewModel.setHengeStatsInterval(seconds)
+                            },
+                            label = { Text(engineIntervalLabel(seconds)) },
+                            colors = PodroidChipColors(),
+                        )
+                    }
+                }
+                if (interval == 0) {
+                    Text(
+                        text = stringResource(R.string.status_engine_disabled),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = stringResource(R.string.status_engine_disabled_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    if (hengeStats == null) {
+                        Text(
+                            text = stringResource(R.string.status_engine_restart_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    hengeStats?.let { s ->
+                        val latestUptime = statsHistory.lastOrNull()?.uptimeSec ?: 0.0
+                        val window = statsHistory.filter { it.uptimeSec >= latestUptime - 60.0 }
+                        EngineStatsGraph(
+                            samples = window.mapNotNull { it.guestMips },
+                            currentValue = s.guestMips,
+                            valueLabel = stringResource(R.string.status_engine_guest_mips),
+                            modifier = Modifier.padding(bottom = PodroidTokens.Spacing.SM),
+                        )
+                        PodroidListRow(
+                            label = stringResource(R.string.status_engine_guest_mips),
+                            value = s.guestMips?.let {
+                                stringResource(
+                                    R.string.status_engine_guest_mips_value,
+                                    String.format(Locale.US, "%.1f", it),
+                                )
+                            } ?: stringResource(R.string.status_engine_unavailable),
+                            mono = true,
+                        )
+                        PodroidListRow(
+                            label = stringResource(R.string.status_engine_blocks),
+                            value = formatRate(s.blocksPerSec) + " /s",
+                            mono = true,
+                        )
+                        PodroidListRow(
+                            label = stringResource(R.string.status_engine_translate),
+                            value = formatRate(s.translatedPerSec) + " /s · " +
+                                String.format(Locale.US, "%.1f%%", s.translateTimePercent),
+                            mono = true,
+                        )
+                        PodroidListRow(
+                            label = stringResource(R.string.status_engine_translate_latency),
+                            value = s.translateMicros?.let { String.format(Locale.US, "%.1f µs", it) }
+                                ?: stringResource(R.string.status_engine_unavailable),
+                            mono = true,
+                        )
+                        PodroidListRow(
+                            label = stringResource(R.string.status_engine_cache),
+                            value = "${s.blocksHeld} · " +
+                                String.format(Locale.US, "%.1f MB", s.jitMb),
+                            mono = true,
+                        )
+                        PodroidListRow(
+                            label = stringResource(R.string.status_engine_slow_mem),
+                            value = formatRate(s.slowMemPerSec) + " /s",
+                            mono = true,
+                        )
+                        PodroidListRow(
+                            label = stringResource(R.string.status_engine_sysreg),
+                            value = formatRate(s.sysregPerSec) + " /s",
+                            mono = true,
+                        )
+                        PodroidListRow(
+                            label = stringResource(R.string.status_engine_irq),
+                            value = formatRate(s.interruptsPerSec) + " / " +
+                                formatRate(s.exceptionsPerSec) + " /s",
+                            mono = true,
+                        )
+                        PodroidListRow(
+                            label = stringResource(R.string.status_engine_tlb),
+                            value = formatRate(s.tlbFlushPerSec) + " /s · " +
+                                (s.refillWalksPerSec?.let { formatRate(it) + " walks/s" }
+                                    ?: stringResource(R.string.status_engine_unavailable)),
+                            mono = true,
+                        )
+                        PodroidListRow(
+                            label = stringResource(R.string.status_engine_ijc),
+                            value = formatRate(s.ijcFillsPerSec) + " /s · " +
+                                formatRate(s.ijcResetsPerSec) + " resets/s",
+                            mono = true,
+                        )
+                        PodroidListRow(
+                            label = stringResource(R.string.status_engine_idle),
+                            value = String.format(Locale.US, "%.1f%%", s.idlePercent),
+                            mono = true,
+                        )
+                        PodroidListRow(
+                            label = stringResource(R.string.status_engine_aot),
+                            value = s.aotHitPercent?.let { String.format(Locale.US, "%.1f%%", it) }
+                                ?: stringResource(R.string.status_engine_unavailable),
+                            mono = true,
+                        )
+                        s.vcpuGuestInsnsPerSec.forEachIndexed { index, mips ->
+                            PodroidListRow(
+                                label = stringResource(R.string.status_engine_vcpu, index),
+                                value = String.format(Locale.US, "%.1f MIPS", mips / 1_000_000.0),
+                                mono = true,
+                            )
+                        }
+                    }
+                    PodroidGhostButton(
+                        text = stringResource(R.string.status_engine_export),
+                        enabled = hengeStats != null,
+                        onClick = { viewModel.exportStats(context) },
+                    )
+                }
+                exportError?.let { message ->
+                    Text(
+                        text = message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+
                 Text(
                     text = stringResource(R.string.status_refresh_hint),
                     style = MaterialTheme.typography.bodySmall,
@@ -379,6 +534,21 @@ private fun perfVerdict(bottleneck: Bottleneck): Pair<Int, Color> = when (bottle
 /** Paging throughput: KB/s below 1 MB/s, MB/s above. */
 private fun formatSwapRate(kbPerSec: Long): String =
     if (kbPerSec >= 1024) String.format("%.0f MB/s", kbPerSec / 1024.0) else "$kbPerSec KB/s"
+
+@Composable
+private fun engineIntervalLabel(seconds: Int): String = when (seconds) {
+    0 -> stringResource(R.string.status_engine_interval_off)
+    1 -> stringResource(R.string.status_engine_interval_1s)
+    2 -> stringResource(R.string.status_engine_interval_2s)
+    else -> stringResource(R.string.status_engine_interval_5s)
+}
+
+/** Compact rate: 1234 -> "1.2K", 2500000 -> "2.50M". */
+private fun formatRate(value: Double): String = when {
+    value >= 1_000_000.0 -> String.format(Locale.US, "%.2fM", value / 1_000_000.0)
+    value >= 1_000.0 -> String.format(Locale.US, "%.1fK", value / 1_000.0)
+    else -> String.format(Locale.US, "%.0f", value)
+}
 
 @Composable
 private fun backendLabel(selection: EngineSelection, activeId: String): String {

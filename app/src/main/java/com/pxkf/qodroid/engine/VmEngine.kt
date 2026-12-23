@@ -366,6 +366,8 @@ data class VmConfig(
      *  engine, ~3.4× faster than TCG). Henge requires an aarch64 guest; on
      *  x86_64 the engine silently falls back to TCG. */
     val qemuAccel: String = "tcg",
+    /** HengE counter interval in seconds; 0 keeps engine counters off. */
+    val hengeStatsSeconds: Int = 0,
     val highmem: Boolean = true,
     /** Share Downloads through virtiofs (vhost-user-fs) instead of virtio-9p. */
     val virtioFsEnabled: Boolean = false,

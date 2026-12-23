@@ -1,12 +1,18 @@
 package com.pxkf.qodroid.ui.screens.status
 
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.pxkf.qodroid.data.repository.PortForwardRepository
 import com.pxkf.qodroid.data.repository.SettingsRepository
+import com.pxkf.qodroid.engine.EngineStatsCollector
 import com.pxkf.qodroid.engine.EngineHolder
 import com.pxkf.qodroid.engine.EngineSelection
+import com.pxkf.qodroid.engine.HengeStatsExport
+import com.pxkf.qodroid.engine.HengeStatsSnapshot
 import com.pxkf.qodroid.engine.RuntimeAccelerator
 import com.pxkf.qodroid.engine.RuntimeAcceleratorProbe
 import com.pxkf.qodroid.engine.VmState
@@ -26,12 +32,16 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import javax.inject.Inject
 
 data class StatusUiState(
@@ -63,6 +73,8 @@ data class StatusUiState(
     val bottleneck: Bottleneck = Bottleneck.NONE,
     /** True once the first diagnostics delta landed (2s after the screen opens). */
     val diagnosticsReady: Boolean = false,
+    /** HengE counter interval in seconds; 0 means the engine counters are off. */
+    val hengeStatsInterval: Int = 0,
     val metrics: HostMetricsSnapshot = HostMetricsSnapshot(
         phoneTotalRamMb = 0,
         phoneAvailRamMb = 0,
@@ -97,6 +109,11 @@ class StatusViewModel @Inject constructor(
     private val perfSampler = PerformanceDiagnostics()
     /** Latest VM CPU share of its own vCPU budget, fed into the diagnostics sampler. */
     private var lastVmBudgetPercent = 0f
+    /** Live engine counters, fed from QEMU's stderr drain. */
+    val hengeStats: StateFlow<HengeStatsSnapshot?> = EngineStatsCollector.stats
+    val hengeStatsHistory: StateFlow<List<HengeStatsSnapshot>> = EngineStatsCollector.history
+    private val _exportError = MutableStateFlow<String?>(null)
+    val exportError: StateFlow<String?> = _exportError.asStateFlow()
 
     val uiState: StateFlow<StatusUiState> = combine(
         combine(
@@ -128,8 +145,9 @@ class StatusViewModel @Inject constructor(
             _diagnostics,
             _cpuTempC,
             _runtimeAccelerator,
-        ) { diag, temp, accelerator ->
-            arrayOf(diag, temp, accelerator)
+            settingsRepository.hengeStatsInterval,
+        ) { diag, temp, accelerator, statsInterval ->
+            arrayOf(diag, temp, accelerator, statsInterval)
         },
         engine.backendIdFlow,
     ) { a, b, c, d, backendId ->
@@ -169,6 +187,7 @@ class StatusViewModel @Inject constructor(
             cpuTempC = d[1] as Float?,
             bottleneck = PerformanceDiagnostics.classify(diag),
             diagnosticsReady = diag != null,
+            hengeStatsInterval = d[3] as Int,
             metrics = b[3] as HostMetricsSnapshot,
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), StatusUiState())
@@ -196,6 +215,52 @@ class StatusViewModel @Inject constructor(
         val storageImg = File(context.filesDir, "storage.img")
         val rss = if (engine.state.value is VmState.Running) engine.emulatorRssMb() else null
         _metrics.value = HostMetrics.snapshot(context, storageImg, rss)
+    }
+
+    fun setHengeStatsInterval(seconds: Int) {
+        viewModelScope.launch { settingsRepository.setHengeStatsInterval(seconds.coerceIn(0, 60)) }
+    }
+
+    fun clearExportError() {
+        _exportError.value = null
+    }
+
+    /** Writes JSON + CSV of the retained counters into filesDir and offers them. */
+    fun exportStats(context: Context) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val history = EngineStatsCollector.history.value
+                if (history.isEmpty()) {
+                    _exportError.value = context.getString(com.pxkf.qodroid.R.string.status_engine_export_empty)
+                    return@launch
+                }
+                val dir = File(context.filesDir, "diagnostics").apply { mkdirs() }
+                val base = "aurora-perf-" +
+                    SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+                val json = File(dir, "$base.json").apply { writeText(HengeStatsExport.json(history)) }
+                val csv = File(dir, "$base.csv").apply { writeText(HengeStatsExport.csv(history)) }
+                val authority = context.packageName + ".fileprovider"
+                val streams = arrayListOf(
+                    FileProvider.getUriForFile(context, authority, json),
+                    FileProvider.getUriForFile(context, authority, csv),
+                )
+                val send = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                    type = "text/plain"
+                    putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(streams))
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                val chooser = Intent.createChooser(
+                    send,
+                    context.getString(com.pxkf.qodroid.R.string.status_engine_export_chooser),
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(chooser)
+            } catch (e: Exception) {
+                _exportError.value = context.getString(
+                    com.pxkf.qodroid.R.string.status_engine_export_failed,
+                    e.message ?: e.javaClass.simpleName,
+                )
+            }
+        }
     }
 
     private fun sampleVmLoad() {
