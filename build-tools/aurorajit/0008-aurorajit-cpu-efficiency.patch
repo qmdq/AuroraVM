@@ -1,0 +1,196 @@
+--- a/accel/henge/henge-accel-ops.c
++++ b/accel/henge/henge-accel-ops.c
+@@ -634,6 +634,17 @@
+ {
+     CPUState *cs = arg;
+     HvCpu *cpu;
++    /* Debug knobs are immutable for the lifetime of this QEMU process. */
++    const bool measure_cost = getenv("HENGE_COST") != NULL;
++    const bool wake_stats = getenv("HENGE_WAKE_STATS") != NULL;
++    const bool park_stats = getenv("HENGE_PARK_STATS") != NULL;
++    const bool auth_trace = getenv("HENGE_AUTH_TRACE") != NULL;
++    const bool exit_dump = getenv("HENGE_EXIT_DUMP") != NULL;
++    const char *poll_env = getenv("HENGE_HALT_POLL_NS");
++    /* The loop owns BQL: do not consume a core while preventing useful
++     * device/vCPU work. Legacy bounded polling remains an explicit A/B knob. */
++    int64_t poll_ns = poll_env ? strtoll(poll_env, NULL, 0) : 0;
++    poll_ns = MAX(0, MIN(poll_ns, 100000));
+     /*
+      * Per-vCPU exit tally, for one question only: is this vCPU looping
+      * without making progress?
+@@ -752,29 +763,17 @@
+          * rewrite env for a parked CPU -- PSCI CPU_ON -- is handled where it
+          * happens instead; see henge_service_psci().
+          */
+-        int64_t t_park0 = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+         int was_halted = cs->halted;
+-        /*
+-         * 宿主侧 halt-polling（KVM halt_poll_ns 的同构）：决定睡之前先有界轮询一小段，
+-         * 短等（UEFI 里大量 ms 级 park）不付 futex + main-loop 调度往返；
+-         * 长睡仍然真睡。poll 期间不持 BQL，只看 QEMU 自己的 idle 谓词。
+-         */
+-        int64_t ev_before = henge_ev_ts[cix];
+-        if (was_halted) {
+-            /* 第四戳：park 入口的 armed-deadline Δ（virtual 域，1:1 wall）。 */
+-            static int64_t poll_ns = -1;
+-            if (poll_ns < 0) {
+-                const char *e = getenv("HENGE_HALT_POLL_NS");
+-                poll_ns = e ? strtoll(e, NULL, 0) : 100000;  /* 默认 100 us */
+-            }
+-            if (poll_ns > 0) {
+-                int64_t dl = t_park0 + poll_ns;
+-                while (qemu_clock_get_ns(QEMU_CLOCK_REALTIME) < dl) {
+-                    if (!cpu_thread_is_idle(cs)) {
+-                        break;
+-                    }
+-                    __asm__ volatile("yield" ::: "memory");
++        int64_t t_park0 = was_halted && (poll_ns || wake_stats || park_stats)
++                        ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
++        int64_t ev_before = wake_stats ? henge_ev_ts[cix] : 0;
++        if (was_halted && poll_ns > 0) {
++            int64_t dl = t_park0 + poll_ns;
++            while (qemu_clock_get_ns(QEMU_CLOCK_REALTIME) < dl) {
++                if (!cpu_thread_is_idle(cs)) {
++                    break;
+                 }
++                __asm__ volatile("yield" ::: "memory");
+             }
+         }
+         if (was_halted && henge_auth_active()) {
+@@ -805,7 +804,7 @@
+             if (!henge_auth_line(ci0, 0))
+                 hv_cpu_wait(cpu, 2000000);   /* 引擎自己的 wake_cv：2ms 超时兜底 */
+         }
+-        if (was_halted && cpu_can_run(cs)) {
++        if (wake_stats && was_halted && cpu_can_run(cs)) {
+             /* 唤醒原因 + wake_late：事件置位 → running。 */
+             static struct { uint64_t n, ev, to, none, wl_sum[2], wl_hist[2][3]; } wk[HV_MAX_CPUS_SHIM];
+             int64_t last_ev_val = henge_ev_ts[cix];
+@@ -823,7 +822,7 @@
+                 wk[cix].wl_sum[0] += d; wk[cix].wl_hist[0][d < 500000 ? 0 : d < 2000000 ? 1 : 2]++; }
+             else if (reason == 1) wk[cix].to++;
+             else wk[cix].none++;
+-            if (getenv("HENGE_WAKE_STATS") && (wk[cix].n % 256) == 0)
++            if (wake_stats && (wk[cix].n % 256) == 0)
+                 fprintf(stderr, "henge-wake: cpu%u n=%llu ev=%llu timeout=%llu none=%llu "
+                         "wl_avg=%lluus hist(<0.5/<2/>=2ms)=%llu/%llu/%llu\n", cix,
+                         (unsigned long long)wk[cix].n, (unsigned long long)wk[cix].ev,
+@@ -832,7 +831,7 @@
+                         (unsigned long long)wk[cix].wl_hist[0][0], (unsigned long long)wk[cix].wl_hist[0][1],
+                         (unsigned long long)wk[cix].wl_hist[0][2]);
+         }
+-        if (was_halted && cpu_can_run(cs)) {
++        if (park_stats && was_halted && cpu_can_run(cs)) {
+             /*
+              * No hv_engine_load_state() here.  It used to run in authority
+              * mode "because PSCI/QEMU rewrote the parked vCPU's env".
+@@ -866,7 +865,7 @@
+             if ((uint64_t)d > pk[cix].max_ns) pk[cix].max_ns = (uint64_t)d;
+             pk[cix].hist[d < 50000 ? 0 : d < 500000 ? 1 : d < 2000000 ? 2 :
+                          d < 5000000 ? 3 : 4]++;
+-            if (getenv("HENGE_PARK_STATS") && (pk[cix].n % 256) == 0) {
++            if (park_stats && (pk[cix].n % 256) == 0) {
+                 fprintf(stderr, "henge-park: cpu%u n=%llu sum=%llums avg=%lluus max=%lluus "
+                         "hist(<50us/<0.5/<2/<5/>=5ms)=%llu/%llu/%llu/%llu/%llu\n", cix,
+                         (unsigned long long)pk[cix].n,
+@@ -918,17 +917,19 @@
+                必须把 wall-clock 与 CPU/往返账一起读。 */
+             static struct { uint64_t wfi, ext, other, outside_ns; int64_t t_exit; uint64_t n; } cost[HV_MAX_CPUS_SHIM];
+             for (;;) {
+-                int64_t t_enter = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+-                if (cost[cix].t_exit) {
+-                    cost[cix].outside_ns += (uint64_t)(t_enter - cost[cix].t_exit);
++                if (measure_cost) {
++                    int64_t t_enter = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++                    if (cost[cix].t_exit) {
++                        cost[cix].outside_ns += (uint64_t)(t_enter - cost[cix].t_exit);
++                    }
++                    cost[cix].n++;
+                 }
+-                cost[cix].n++;
+                 /* C4: site 0 退役 —— 不再在重入前发布快照；权威电平由引擎
+                    自己读 hook，变化由 O1/O2 的 sticky 位传递。 */
+                 r = hv_run(cpu);
+                 ex[cix].runs++;
+                 if (cix < 8) __atomic_add_fetch(&henge_vcpu_runs[cix], 1, __ATOMIC_RELAXED);
+-                if (henge_auth_active() && getenv("HENGE_AUTH_TRACE")) {
++                if (auth_trace && henge_auth_active()) {
+                     static int n[HV_MAX_CPUS_SHIM];
+                     if (cix < HV_MAX_CPUS_SHIM && n[cix]++ < 20)
+                         fprintf(stderr, "auth-exit: cpu%d r=%d pc=%llx line=%d halted=%d\n",
+@@ -940,7 +941,7 @@
+                 if (r == HENGE_EXIT_WFI) {
+                     int64_t now_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+                     /* 退出层探针：停顿发生后 GIC 内部判定状态的唯一读窗。 */
+-                    if (getenv("HENGE_EXIT_DUMP")) {
++                    if (exit_dump) {
+                         static int64_t last_dump[HV_MAX_CPUS_SHIM];
+                         int64_t now_us = g_get_monotonic_time();
+                         if (cix < HV_MAX_CPUS_SHIM && now_us - last_dump[cix] >= 100000) {
+@@ -989,11 +990,13 @@
+                 if (henge_tracing(HENGE_TRACE_IRQ)) {
+                     fprintf(stderr, "henge: hv_run returned %d\n", r);
+                 }
+-                cost[cix].t_exit = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+-                if (r == HENGE_EXIT_WFI) cost[cix].wfi++;
+-                else if (r == HENGE_EXIT_SYSREG_EXT || r == HENGE_EXIT_PSCI_EXT) cost[cix].ext++;
+-                else cost[cix].other++;
+-                if (((cost[cix].n & 0x3ff) == 0) && getenv("HENGE_COST")) {
++                if (measure_cost) {
++                    cost[cix].t_exit = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++                    if (r == HENGE_EXIT_WFI) cost[cix].wfi++;
++                    else if (r == HENGE_EXIT_SYSREG_EXT || r == HENGE_EXIT_PSCI_EXT) cost[cix].ext++;
++                    else cost[cix].other++;
++                }
++                if (measure_cost && ((cost[cix].n & 0x3ff) == 0)) {
+                     static int64_t last_us[HV_MAX_CPUS_SHIM];
+                     int64_t now_us = g_get_monotonic_time();
+                     if (now_us - last_us[cix] >= 2000000) {
+@@ -1011,9 +1014,9 @@
+                 if (r != HENGE_EXIT_SYSREG_EXT && r != HENGE_EXIT_PSCI_EXT) {
+                     break;
+                 }
+-                int64_t t_pre_bql = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++                int64_t t_pre_bql = measure_cost ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
+                 int icls = 7;
+-                if (r == HENGE_EXIT_SYSREG_EXT) {
++                if (measure_cost && r == HENGE_EXIT_SYSREG_EXT) {
+                     uint32_t preg = 0;
+                     if (hv_engine_sysreg_peek(cpu, &preg)) {
+                         unsigned crn = (preg >> 7) & 15, crm = (preg >> 3) & 15, op2 = preg & 7;
+@@ -1027,9 +1030,9 @@
+                     }
+                 }
+                 bql_lock();
+-                int64_t t_post_bql = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++                int64_t t_post_bql = measure_cost ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
+                 henge_service_external_exit(cs, cpu, r);
+-                int64_t t_post_svc = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++                int64_t t_post_svc = measure_cost ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
+                 /*
+                  * Service stays, copy goes.  An ICC_EOIR1 write here really
+                  * does reach QEMU's GIC and really does drop the line; the
+@@ -1038,11 +1041,11 @@
+                  * second, staler opinion.
+                  */
+                 bql_unlock();
+-                {
++                if (measure_cost) {
+                     static struct { uint64_t in, bql, svc, out; } seg[HV_MAX_CPUS_SHIM];
+-                    static struct { uint64_t n, bql, fn; } bycls[8];
++                    static _Thread_local struct { uint64_t n, bql, fn; } bycls[8];
+                     static uint64_t env_sum[HV_MAX_CPUS_SHIM], res_sum[HV_MAX_CPUS_SHIM], env_n[HV_MAX_CPUS_SHIM];
+-                    static uint64_t iar_hist[4];
++                    static _Thread_local uint64_t iar_hist[4];
+                     seg[cix].in += (uint64_t)(t_pre_bql - cost[cix].t_exit);
+                     seg[cix].bql += (uint64_t)(t_post_bql - t_pre_bql);
+                     seg[cix].svc += (uint64_t)(t_post_svc - t_post_bql);
+@@ -1061,7 +1064,7 @@
+                             res_sum[cix] += env - (uint64_t)(t_post_svc - t_pre_bql) - (uint64_t)(t_pre_bql - cost[cix].t_exit);
+                         }
+                     }
+-                    if (((cost[cix].n & 0x3ff) == 0) && getenv("HENGE_COST")) {
++                    if (measure_cost && ((cost[cix].n & 0x3ff) == 0)) {
+                         static int64_t last2[HV_MAX_CPUS_SHIM];
+                         int64_t now_us = g_get_monotonic_time();
+                         if (now_us - last2[cix] >= 2000000) {

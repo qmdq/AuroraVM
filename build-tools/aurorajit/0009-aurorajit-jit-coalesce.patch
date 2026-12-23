@@ -1,0 +1,153 @@
+--- a/accel/henge/engine/core/machine.h
++++ b/accel/henge/engine/core/machine.h
+@@ -286,6 +286,11 @@
+ 
+     HvJitRegion jit;
+     HvBlock *hash[HV_BLOCK_HASH];
++    /* Advisory, bounded compile ownership for cold blocks. Never a guest lock. */
++    uint8_t aurora_compile_claim[256];
++    int aurora_coalesce;
++    uint64_t aurora_compile_deferred, aurora_compile_reused, aurora_compile_dupe;
++    uint64_t aurora_compile_late_reused;
+     HvBlock *blocks;
+     int nblocks;
+     uint32_t max_blocks, max_slots; /* sized from the JIT region (machine.c) */
+--- a/accel/henge/engine/core/machine.c
++++ b/accel/henge/engine/core/machine.c
+@@ -82,6 +82,7 @@
+     m->stop_pc = ~0ull;
+     m->stop_pc2 = ~0ull;
+     m->chain = getenv("HENGE_NO_CHAIN") ? 0 : 1;
++    m->aurora_coalesce = getenv("HV_NO_TRANSLATE_COALESCE") == NULL;
+     m->slots = calloc(m->max_slots, sizeof *m->slots);
+     m->slot_site = calloc(m->max_slots, sizeof *m->slot_site);
+     m->slot_stub = calloc(m->max_slots, sizeof *m->slot_stub);
+--- a/accel/henge/engine/core/dispatch.c
++++ b/accel/henge/engine/core/dispatch.c
+@@ -636,7 +636,9 @@
+     pthread_rwlock_unlock(&m->aot_rw);
+ }
+ 
+-static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, const uint32_t *code, uint32_t avail) {
++static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags,
++                       const uint32_t *code, uint32_t avail, unsigned *retry_budget,
++                       int *retry) {
+     HvMachine *m = cpu->m;
+     uint32_t j = (uint32_t)((va >> 2) ^ (va >> 18) ^ ((uint64_t)flags << 13)) & ((1u << HV_JC_BITS) - 1);
+     __typeof__(cpu->pc_state->jc[0]) *jc = cpu->pc_state->jc;
+@@ -688,7 +690,35 @@
+         return b;
+     }
+ 
++    uint8_t *claim = NULL;
++    int contested = 0;
+     if (m->flush_pending) goto flush_unlocked;
++    /* A concurrent vCPU may be translating exactly this block. Defer at most
++       twice to the dispatcher, where interrupts/TLB requests/STW are serviced.
++       A hash collision or stalled owner must never block the guest. */
++    if (m->aurora_coalesce && m->ncpus > 1 && !m->big_lock_on) {
++        uint8_t *slot = &m->aurora_compile_claim[h & 255u];
++        uint8_t expected = 0;
++        if (__atomic_compare_exchange_n(slot, &expected, 1, 0,
++                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
++            claim = slot;
++            /* The previous owner may have published after our initial miss. */
++            b = find(m, h, va, pa, flags, gen);
++            if (b) {
++                __atomic_store_n(claim, 0, __ATOMIC_RELEASE);
++                __atomic_add_fetch(&m->aurora_compile_reused, 1, __ATOMIC_RELAXED);
++                jc[j].va = va; jc[j].b = b;
++                return b;
++            }
++        } else if (*retry_budget) {
++            --*retry_budget;
++            *retry = 1;
++            __atomic_add_fetch(&m->aurora_compile_deferred, 1, __ATOMIC_RELAXED);
++            return NULL;
++        } else {
++            contested = 1;
++        }
++    }
+     /* Writes to this page must take the slow path from now on so we notice them:
+        before its code is read (so a write after that, or the IC IVAU after it,
+        invalidates what we make), and without the lock (it may scan every CPU's
+@@ -744,6 +774,13 @@
+         m->stats.translate_ticks += mach_absolute_time() - t0;
+         m->stats.translated_insns += nb.ninsns;
+     }
++    /* A contended fallback may have emitted in parallel with the owner. If
++       the owner has since published, reuse it before reserving arena bytes. */
++    if (contested && (b = find(m, h, va, pa, flags, gen))) {
++        __atomic_add_fetch(&m->aurora_compile_late_reused, 1, __ATOMIC_RELAXED);
++        jc[j].va = va; jc[j].b = b;
++        return b;
++    }
+     /* ...and place it in the region (space is reserved atomically, so no lock either)... */
+     size_t used0 = m->jit.used;
+     if (hv_translate_place(m, &nb) != 0) { /* JIT region full: start over */
+@@ -778,6 +815,8 @@
+     b = find(m, h, va, pa, flags, gen); /* another CPU may have just made it: ours is dropped (its space stays used until a flush) */
+     if (b) {
+         pthread_mutex_unlock(&m->tr_mu);
++        if (claim) __atomic_store_n(claim, 0, __ATOMIC_RELEASE);
++        __atomic_add_fetch(&m->aurora_compile_dupe, 1, __ATOMIC_RELAXED);
+         jc[j].va = va, jc[j].b = b;
+         return b;
+     }
+@@ -816,12 +855,16 @@
+     b->next = m->hash[h];
+     __atomic_store_n(&m->hash[h], b, __ATOMIC_RELEASE);
+     pthread_mutex_unlock(&m->tr_mu);
++    /* The local cache is normally filled on a second lookup; fill it now. */
++    jc[j].va = va; jc[j].b = b;
++    if (claim) __atomic_store_n(claim, 0, __ATOMIC_RELEASE);
+     return b;
+ flush_unlocked:
+     pthread_mutex_lock(&m->tr_mu);
+ flush:
+     __atomic_store_n(&m->flush_pending, 1, __ATOMIC_SEQ_CST);
+     pthread_mutex_unlock(&m->tr_mu);
++    if (claim) __atomic_store_n(claim, 0, __ATOMIC_RELEASE);
+     hv_machine_kick_all(m);
+     return NULL;
+ }
+@@ -1296,6 +1339,11 @@
+     double dt = (double)(now - last_t) / 24e6;
+     HvStats *s = &m->stats;
+ #define RATE(f) ((double)(s->f - last.f) / dt)
++    fprintf(stderr, "aurora-jit: deferred=%llu reacquired=%llu late_reuse=%llu duplicate=%llu\n",
++            (unsigned long long)__atomic_load_n(&m->aurora_compile_deferred, __ATOMIC_RELAXED),
++            (unsigned long long)__atomic_load_n(&m->aurora_compile_reused, __ATOMIC_RELAXED),
++            (unsigned long long)__atomic_load_n(&m->aurora_compile_late_reused, __ATOMIC_RELAXED),
++            (unsigned long long)__atomic_load_n(&m->aurora_compile_dupe, __ATOMIC_RELAXED));
+     fprintf(stderr,
+             "stats %5.0fs: blocks %.2fM/s, translated %.0f/s (again: va %.0f%% va+pa %.0f%%; %.0f%% of time, %.1f insns, %.1fx), slow mem %.0fK/s, mrs %.0fK/s msr %.0fK/s sys %.0fK/s, "
+             "exc %.0f/s irq %.0f/s, tlb flush %.0f/s, fetch walks %.0fK/s, wfi %.0f/s (%.0f%% idle), flushes %.0f/s (smc %.0f ic %.0f full %.0f), blocks held %d (%.0f MB, %llu full flushes), chained %.0f/s ijc fills %.0fK/s resets %.0f/s, el%u pc %llx\n",
+@@ -1730,6 +1778,7 @@
+ static int run_loop(HvCpu *cpu, int one) {
+     HvMachine *m = cpu->m;
+     uint32_t since_tick = 0;
++    unsigned compile_retry_budget = 2;
+     uint64_t next_due = 0; /* host time of this CPU's next timer event, from its last tick (0: none armed) */
+     uint64_t last_fault = ~0ull, prev_pc = 0;
+     HvBlock *prev_b = NULL;
+@@ -1821,10 +1870,18 @@
+         }
+         last_fault = ~0ull;
+         uint64_t flushes = m->stats.block_flushes;
+-        HvBlock *b = lookup(cpu, cpu->pc, pa, block_flags(cpu), code, avail);
++        int compile_retry = 0;
++        HvBlock *b = lookup(cpu, cpu->pc, pa, block_flags(cpu), code, avail,
++                            &compile_retry_budget, &compile_retry);
+         /* A full flush while translating freed the slot the last exit came through,
+            and new blocks may have it now: chaining it would rewrite one of theirs. */
+         if (m->stats.block_flushes != flushes) pending_chain = NULL;
++        if (compile_retry) {
++            /* Do not hold a translation lock or wait on another vCPU. */
++            sched_yield();
++            continue;
++        }
++        compile_retry_budget = 2;
+         if (!b) {
+             /* Everything is about to be dropped, or just was (another CPU may have
+                done the flush this lookup asked for): try again after. */

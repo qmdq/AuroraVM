@@ -963,7 +963,11 @@ class QemuEngine @Inject constructor(
                 pb.environment()[k] = v
             }
             if (BuildConfig.DEBUG) {
-                for ((k, v) in HengeDebugConfig.read(context).env) {                    pb.environment()[k] = v
+                if (config.qemuAccel == "henge" && !config.lowPowerMode) {
+                    pb.environment()["HV_ADPF_VCPU"] = "1"
+                }
+                for ((k, v) in HengeDebugConfig.read(context).env) {
+                    pb.environment()[k] = v
                 }
             }
             // Discard QEMU's stdout. Nothing routes there today (serial/QMP use
@@ -2193,8 +2197,18 @@ class QemuEngine @Inject constructor(
                 append(",hostfwd=${rule.protocol}:$hostAddr:${rule.hostPort}-:${rule.guestPort}")
             }
         }
-        args += "-netdev"; args += netdevArg
-        args += "-device"; args += "${config.nicModel},netdev=net0,romfile="
+        val desktopLab = BuildConfig.DEBUG && context.packageName == "com.pxkf.qodroid.aurorajit" &&
+            config.vmMode == VmMode.WINDOWS && config.customImagePath ==
+            File(context.filesDir, "win11/Win11-ARM64.qcow2").absolutePath
+        if (desktopLab) {
+            // Audit mode runs as a local administrator. No guest network or
+            // port forwards. Keep diagnostics separate from the UI's QMP.
+            args += "-nic"; args += "none"
+            args += "-qmp"; args += "unix:${context.filesDir}/win11/monitor.sock,server=on,wait=off"
+        } else {
+            args += "-netdev"; args += netdevArg
+            args += "-device"; args += "${config.nicModel},netdev=net0,romfile="
+        }
 
         // USB host controller for hot-plugged passthrough devices. Only emitted
         // when the feature is on — the XHCI model adds emulation overhead that

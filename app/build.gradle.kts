@@ -23,7 +23,7 @@ val podroidQemuVersionX8664 =
 
 android {
     namespace = "com.pxkf.qodroid"
-    ndkVersion = "27.3.13750724"
+    ndkVersion = providers.gradleProperty("auroraNdk").getOrElse("27.3.13750724")
     compileSdk {
         version = release(36) {
             minorApiLevel = 1
@@ -71,7 +71,9 @@ android {
         // build environments, allowing adb install -r to overwrite-install
         // regardless of which machine produced the APK.
         getByName("debug") {
-            storeFile     = file("debug.keystore")
+            storeFile     = if (providers.gradleProperty("auroraLab").orNull == "true") {
+                file(System.getProperty("user.home") + "/.android/debug.keystore")
+            } else file("debug.keystore")
             storePassword = "android"
             keyAlias      = "AndroidDebugKey"
             keyPassword   = "android"
@@ -80,6 +82,11 @@ android {
 
     buildTypes {
         debug {
+            if (providers.gradleProperty("auroraLab").orNull == "true") {
+                applicationIdSuffix = ".aurorajit"
+                versionNameSuffix = "-AuroraJIT"
+                packaging.jniLibs.keepDebugSymbols += "**/libqemu-system-aarch64.so"
+            }
             isDebuggable = true
             isJniDebuggable = true
             signingConfig = signingConfigs.getByName("debug")

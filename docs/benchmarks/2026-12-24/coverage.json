@@ -1,0 +1,15 @@
+{
+  "rows": 400,
+  "elf_sha256": {
+    "henge": "334e3dd9a9e9dd05d7ce58c1b299da6d14035b28a73f3cc610a716c3ae219b0b",
+    "before": "f3efc5d9e2a3c670942a2a3089cd21d0973861fe1af44da244ccc99ad5ff07ad",
+    "indexed": "71430bc3017bda7cd2471b80123cd1f0cc9fe80d1e2d0e33a378957f172e9032",
+    "poll": "1b7f17518148566a30cda4765f6c89837ca13f88db9abdf82e823f04aa3a1f4d",
+    "qalign": "5f27c01d3fa54ee1582fb82010e81aa00dfb61abe9a421a3bb423fcc27fda5ed"
+  },
+  "retired_instructions": null,
+  "guest_desktop_boot_ms": null,
+  "guest_app_launch_ms": null,
+  "power_w": null,
+  "sustained_30min": null
+}

@@ -1,0 +1,18 @@
+Installed lab UID 10304
+Engine SHA256 59920cc5936324ea3f40f653651f769e9ee1d6cc56c93f759049aac3821a3394
+QEMU emulator version 11.1.3 (henge-11.1.3-62ba5dddda)
+
+Copyright (c) 2003-2026 Fabrice Bellard and the QEMU Project developers
+Accelerators supported in QEMU binary:
+
+henge
+
+nitro
+
+tcg
+tcg AURORA:PASS
+henge henge-vcpu: cpu0 thread start (pc=0)
+
+aurorajit: executed poll-qalign-v7 split-wx
+
+AURORA:PASS

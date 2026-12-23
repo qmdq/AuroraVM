@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 128" width="1120" height="128">
+<style>text {font-family:monospace;fill:#142334;font-size:13px} g:hover rect{fill:#6dd5cc}</style>
+<rect width="100%" height="100%" fill="#faf9f5"/>
+<text x="20" y="25" style="font-size:18px">henge-memory / 658 SIGPROF samples</text>
+<text x="20" y="49">Host frame pointers where available. Translated code is shown as leaf PCs. Width = sample count.</text>
+<g><title>JIT +0x18 d34cfdef | 412 (62.6%)</title><rect x="20.00" y="66" width="675.53" height="27" fill="#f7be72"/>
+<text x="24.00" y="84">JIT +0x18 d34cfdef 62.6%</text>
+</g>
+<g><title>JIT +0x20 f942ccef | 127 (19.3%)</title><rect x="696.23" y="66" width="207.75" height="27" fill="#f7be72"/>
+<text x="700.23" y="84">JIT +0x20 f942ccef 19.3%</text>
+</g>
+<g><title>JIT +0x28 f1000421 | 62 (9.4%)</title><rect x="904.68" y="66" width="101.06" height="27" fill="#f7be72"/>
+<text x="908.68" y="84">JIT +0x28 f</text>
+</g>
+<g><title>JIT +0x10 f942c0ef | 11 (1.7%)</title><rect x="1006.44" y="66" width="17.35" height="27" fill="#f7be72"/>
+</g>
+<g><title>JIT +0x24 f86f68c2 | 10 (1.5%)</title><rect x="1024.50" y="66" width="15.71" height="27" fill="#f7be72"/>
+</g>
+<g><title>JIT +0xfffcc 3500004f | 10 (1.5%)</title><rect x="1040.91" y="66" width="15.71" height="27" fill="#f7be72"/>
+</g>
+<g><title>JIT +0xfffc8 b943c38f | 9 (1.4%)</title><rect x="1057.33" y="66" width="14.07" height="27" fill="#f7be72"/>
+</g>
+<g><title>JIT +0x8 8b071787 | 7 (1.1%)</title><rect x="1072.10" y="66" width="10.79" height="27" fill="#f7be72"/>
+</g>
+<g><title>JIT +0xfffd0 17fc000c | 5 (0.8%)</title><rect x="1083.59" y="66" width="7.51" height="27" fill="#f7be72"/>
+</g>
+<g><title>JIT +0x0 8b226c06 | 3 (0.5%)</title><rect x="1091.79" y="66" width="4.22" height="27" fill="#f7be72"/>
+</g>
+<g><title>JIT +0xfff9c d10021ef | 1 (0.2%)</title><rect x="1096.72" y="66" width="0.94" height="27" fill="#f7be72"/>
+</g>
+<g><title>JIT +0xfffa8 17fc001e | 1 (0.2%)</title><rect x="1098.36" y="66" width="0.94" height="27" fill="#f7be72"/>
+</g>
+<text x="20" y="117">MEIZU 21 / AArch64 / standalone / memory / sampled separately from timing</text></svg>

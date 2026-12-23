@@ -520,6 +520,41 @@ class SettingsRepository @Inject constructor(
                 .getOrDefault(LinuxBootMode.ALPINE)
         }
 
+    /** One-shot setup for a fresh, separately installed AuroraJIT test APK.
+     * Neither filenames nor QEMU arguments come from the calling process. */
+    internal suspend fun configureDesktopLab(): String {
+        if (!com.pxkf.qodroid.BuildConfig.DEBUG ||
+            context.packageName != "com.pxkf.qodroid.aurorajit") return "error unavailable"
+        val disk = File(context.filesDir, "win11/Win11-ARM64.qcow2")
+        val base = File(disk.parentFile, "Win11-Pro-ARM64-base.qcow2")
+        if (!disk.isFile || !disk.canWrite() || !base.isFile || base.canWrite()) {
+            return "error stage the read-only base and writable desktop overlay first"
+        }
+        var result = "error existing configuration"
+        context.dataStore.edit { prefs ->
+            if (prefs[KEY_SETUP_DONE] == true || prefs[KEY_CUSTOM_IMAGE_PATH_ARM64] != null ||
+                prefs[KEY_CUSTOM_IMAGE_PATH] != null || prefs[KEY_VM_MODE] != null) return@edit
+            prefs[KEY_VM_MODE] = VmMode.WINDOWS.name
+            prefs[KEY_VM_ARCH] = VmArch.ARM64.name
+            prefs[KEY_ENGINE_SELECTION] = EngineSelection.QEMU.name
+            prefs[KEY_CUSTOM_IMAGE_PATH_ARM64] = disk.absolutePath
+            prefs[KEY_QEMU_DISK_INTERFACE] = "nvme"
+            prefs[KEY_QEMU_ACCEL] = "henge"
+            prefs[KEY_QEMU_CPU_MODEL] = "cortex-a53"
+            prefs[KEY_VM_CPUS] = 2
+            prefs[KEY_VM_RAM] = 3072
+            prefs[KEY_QEMU_GPU_MODE] = "ramfb"
+            prefs[KEY_QEMU_SOUND_CARD] = "none"
+            prefs[KEY_QEMU_USB_TABLET] = true
+            prefs[KEY_VNC_ENABLED] = true
+            prefs[KEY_VNC_EXPOSE] = false
+            prefs[KEY_AUTO_CHECK_UPDATES] = false
+            prefs[KEY_SETUP_DONE] = true
+            result = "ok offline ARM64 desktop"
+        }
+        return result
+    }
+
     suspend fun setDarkTheme(value: Boolean) {
         setThemeMode(if (value) ThemeMode.DARK else ThemeMode.LIGHT)
     }

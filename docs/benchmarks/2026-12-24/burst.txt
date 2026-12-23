@@ -1,0 +1,22 @@
+henge
+Thermal Status: 0
+  temperature: 310
+{"mode":"straight","iterations":300000000,"native_ns":392545937,"guest_ns":34420622956,"guest_insns":1200000000,"translations":1,"translated_insns":0,"inline_words":0,"memory_translated":0,"memory_inline_words":0,"refill_calls":0,"memory_helpers":0,"arena_words":262144,"samples":0,"split":true,"correct":true}
+qalign
+Thermal Status: 0
+  temperature: 310
+{"mode":"straight","iterations":300000000,"native_ns":326175052,"guest_ns":32279186654,"guest_insns":1200000000,"translations":1,"translated_insns":0,"inline_words":0,"memory_translated":0,"memory_inline_words":0,"refill_calls":0,"memory_helpers":0,"arena_words":262144,"samples":0,"split":true,"correct":true}
+indexed
+Thermal Status: 0
+  temperature: 310
+{"mode":"straight","iterations":300000000,"native_ns":380615729,"guest_ns":46939829096,"guest_insns":1200000000,"translations":1,"translated_insns":0,"inline_words":0,"memory_translated":0,"memory_inline_words":0,"refill_calls":0,"memory_helpers":0,"arena_words":262144,"samples":0,"split":true,"correct":true}
+poll
+Thermal Status: 0
+  temperature: 320
+{"mode":"straight","iterations":300000000,"native_ns":427378646,"guest_ns":41981499099,"guest_insns":1200000000,"translations":1,"translated_insns":0,"inline_words":0,"memory_translated":0,"memory_inline_words":0,"refill_calls":0,"memory_helpers":0,"arena_words":262144,"samples":0,"split":true,"correct":true}
+before
+Thermal Status: 0
+  temperature: 320
+{"mode":"straight","iterations":300000000,"native_ns":439500104,"guest_ns":47476023732,"guest_insns":1200000000,"translations":1,"translated_insns":0,"inline_words":0,"memory_translated":0,"memory_inline_words":0,"refill_calls":0,"memory_helpers":0,"arena_words":262144,"samples":0,"split":true,"correct":true}
+Thermal Status: 0
+  temperature: 320

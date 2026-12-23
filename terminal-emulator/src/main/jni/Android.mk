@@ -7,7 +7,9 @@ LOCAL_LDFLAGS += -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -Wl,--
 # On aarch64 build hosts the NDK ships only Android-targeted host binaries, so
 # ndk-build is driven by the distro clang, whose driver injects -lgcc (absent in
 # the NDK). Suppress it there only; x86_64 hosts use the NDK clang and need none.
+ifneq ($(OS),Windows_NT)
 ifeq ($(shell uname -m),aarch64)
 LOCAL_LDFLAGS += -nostdlib
+endif
 endif
 include $(BUILD_SHARED_LIBRARY)

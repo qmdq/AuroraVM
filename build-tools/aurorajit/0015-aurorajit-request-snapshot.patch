@@ -1,0 +1,54 @@
+--- a/accel/henge/engine/core/dispatch.c
++++ b/accel/henge/engine/core/dispatch.c
+@@ -213,3 +213,13 @@
++/* Single consumer. Keep both sequence loads in their original order and
++   leave the locked drain, invalidations and release ack in machine.c.
++   A racing producer also sets exit_req after publishing its sequence. */
++static inline void poll_requests(HvCpu *cpu) {
++    HvPerCpu *p = cpu->pc_state;
++    uint64_t seq = __atomic_load_n(&p->req_seq, __ATOMIC_ACQUIRE);
++    if (__builtin_expect(seq != __atomic_load_n(&p->ack_seq, __ATOMIC_RELAXED), 0))
++        hv_cpu_process_requests(cpu);
++}
++
+ static void unpark(HvCpu *cpu) {
+     HvPerCpu *p = cpu->pc_state;
+     HvMachine *m = cpu->m;
+@@ -227,5 +237,5 @@
+     }
+     __atomic_store_n(&p->tlb_live, 1, __ATOMIC_SEQ_CST);
+-    hv_cpu_process_requests(cpu); /* what came in while it was parked */
++    poll_requests(cpu); /* what came in while it was parked */
+ }
+ 
+@@ -1807,5 +1817,5 @@
+             continue;
+         }
+-        hv_cpu_process_requests(cpu);
++        poll_requests(cpu);
+         if (cpu->halted) return HV_EXIT_HALT;
+         if (cpu->off) {
+@@ -2061,5 +2071,5 @@
+             if (!aurora_reported) {
+                 aurora_reported = 1;
+-                fprintf(stderr, "aurorajit: executed poll-qalign-v7 split-wx\n");
++                fprintf(stderr, "aurorajit: executed request-v8 split-wx\n");
+             }
+             if (inw && getenv("HENGE_AUTH_TRACE")) {
+--- a/accel/henge/engine/core/machine.c
++++ b/accel/henge/engine/core/machine.c
+@@ -188,4 +188,7 @@
+     seq = p->req_seq;
+     uint32_t flags = p->req_flags, n = p->nreq;
++    /* The page belongs to this batch. Another sender can replace the slot
++       immediately after unlock, before we invalidate and acknowledge it. */
++    uint64_t ijc_page = (flags & HV_REQ_IJC_PAGE) ? p->req_ijc_page : 0;
+     memcpy(q, p->req, n * sizeof q[0]);
+     p->req_flags = 0;
+@@ -201,5 +204,5 @@
+         hv_ijc_reset(cpu, 1);
+     } else if (flags & HV_REQ_IJC_PAGE) {
+-        hv_ijc_drop_code_page(cpu, p->req_ijc_page);
++        hv_ijc_drop_code_page(cpu, ijc_page);
+     }
+     __atomic_store_n(&p->ack_seq, seq, __ATOMIC_RELEASE);

@@ -1,0 +1,60 @@
+# Windows 11 ARM64 桌面实验盘
+
+在 fork 根目录操作。仅在独立实验包 `com.pxkf.qodroid.aurorajit` 中使用。设备序号用 `adb devices -l` 确认，本文用 `$serial` 表示。不要清除实验包的数据或卸载应用，否则会删除私有目录中的系统盘和所有未导出的修改。
+
+## 从已有系统盘启动
+
+在应用首页启动 Windows，或使用下面的命令。启动用的是 Android Activity 和应用自己的前台服务。独立 QMP 监测套接字位于应用私有目录，不监听网络端口。只有实验版中指定路径的测试盘使用该套接字。该配置关闭虚拟网卡，应用的 VNC 只监听手机本机。
+
+```powershell
+python tests/aurorajit/desktop.py $serial start --seconds 1800
+# 已运行时单独截图或查看状态
+python tests/aurorajit/desktop.py $serial shot
+python tests/aurorajit/desktop.py $serial status
+```
+
+截图保存在 `build/windows/desktop-*/`，采样文件每行包含相对秒数、帧哈希和各盘读写累计字节。监测超时或按 Ctrl+C 停止本地采样不会关机。使用 Windows 开始菜单正常关机。审核模式自动进入内置管理员的测试桌面，适合隔离验证，不能作为日常账户。不要在测试镜像内添加个人凭据。交给个人使用前需结束审核模式并完成 Windows 初始设置。
+
+## 从自有 ISO 构建
+
+需要 WSL/Linux 环境中的 7-Zip、wimtools、ntfs-3g、gdisk、dosfstools、mtools 和 qemu-img。确保临时区和本地磁盘有足够空间。脚本只创建普通文件。为每次制作选择新的空目录，保留原 ISO。脚本向临时的 install.wim 添加应答文件，请勿使用唯一的源文件。检查目标索引确为 ARM64 专业版。若 wimlib 报告忽略扩展属性，需另外验证依赖这些属性的功能。
+
+```bash
+iso=/path/to/source.iso
+scratch=$(mktemp -d -p "$HOME")
+mkdir -p build/windows
+7z x "$iso" -o"$scratch" sources/install.wim
+wiminfo "$scratch/sources/install.wim"
+bash tests/aurorajit/windows/prepare-desktop.sh "$scratch/sources/install.wim" 1 build/windows/Win11-Pro-ARM64-base.qcow2
+bash tests/aurorajit/windows/make-winpe.sh "$iso" build/windows/AVM-BCD.img --provision-desktop
+(cd build/windows && qemu-img create -f qcow2 -F qcow2 -b Win11-Pro-ARM64-base.qcow2 Win11-ARM64.qcow2)
+```
+
+基础盘已包含 Windows、MSR 和空的 EFI 分区。差分盘以相对路径引用同目录基础盘，两个文件必须成对保留。下面仅用于**全新的实验安装**。脚本拒绝覆盖同名文件。手机暂存时需要约两份基础盘的空间。先安装 [v8 实验 APK](../README.md)。
+
+```powershell
+python tests/aurorajit/windows/stage-disk.py $serial build/windows/Win11-Pro-ARM64-base.qcow2 --readonly
+python tests/aurorajit/windows/stage-disk.py $serial build/windows/Win11-ARM64.qcow2
+python tests/aurorajit/windows/stage-disk.py $serial build/windows/AVM-BCD.img --readonly
+python tests/aurorajit/desktop.py $serial provision
+```
+
+在另一个终端用 `desktop.py $serial shot` 查看首次引导结果。此阶段使用实验包 UID 和 APK 内引擎，启动临时 WinPE 给唯一的 NVMe 虚拟盘执行 BCDBoot。脚本只识别卷标 AuroraWin11 和 AVMBOOT，不格式化分区。在画面确认 `AURORA_BCDBOOT_OK` 后，执行 `python tests/aurorajit/desktop.py $serial enter`，等待 WinPE 关机。执行 `python tests/aurorajit/desktop.py $serial configure` 进行一次性配置，然后启动应用。已有配置会被拒绝。
+
+## 备份
+
+确认 Windows **完全关机**，且电脑当前目录有匹配的基础盘，再导出手机上的差分盘。导出期间保持关机。应用中的基础盘、差分盘都位于 `files/win11` 下。默认重新核验两端基础盘 SHA-256。
+
+```powershell
+python tests/aurorajit/windows/export-overlay.py $serial build/windows/Win11-backup.qcow2
+```
+
+可在 WSL 用全新输出名合并为不依赖基础盘的单文件。输出完成后检查虚拟盘和 backing file 信息，保留原始文件直到验证成功。
+
+```bash
+cd build/windows
+qemu-img check Win11-backup.qcow2
+test ! -e Win11-standalone.qcow2 && qemu-img convert -p -O qcow2 Win11-backup.qcow2 Win11-standalone.qcow2
+qemu-img check Win11-standalone.qcow2
+qemu-img info Win11-standalone.qcow2
+```

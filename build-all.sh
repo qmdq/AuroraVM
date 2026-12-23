@@ -37,6 +37,7 @@ Commands:
   rootfs        Build Alpine rootfs squashfs (alpine-rootfs.squashfs)
   qemu          Build QEMU + podroid-bridge + podroid-launcher
   apk           Build the Android APK (also builds libtermux.so via Gradle NDK)
+  aurora        Build optimized ARM QEMU and actual debug APK (--qemu PATH [--replace])
   deploy        Build APK, uninstall old version, and install to device
   test          Perform full build, install, and automated boot validation
   clean         Remove build artifacts and temporary containers
@@ -247,6 +248,7 @@ case "$1" in
     rootfs)    build_rootfs ;;
     qemu)      build_qemu ;;
     apk)       build_apk ;;
+    aurora)    shift; python3 "$SCRIPT_DIR/build-tools/build-aurora-apk.py" "$@" ;;
     deploy)    build_apk && deploy_apk ;;
     test)      run_boot_test ;;
     all)

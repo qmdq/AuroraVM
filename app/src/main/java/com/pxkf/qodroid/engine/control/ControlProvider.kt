@@ -272,6 +272,10 @@ class ControlProvider : ContentProvider() {
 
     private suspend fun execute(ctx: Context, method: String, arg: String?): String {
         val ep = EntryPointAccessors.fromApplication(ctx, ControlProviderEntryPoint::class.java)
+        if (com.pxkf.qodroid.BuildConfig.DEBUG && ctx.packageName == "com.pxkf.qodroid.aurorajit" &&
+            method == "lab-desktop" && arg == null && Binder.getCallingUid() == 2000) {
+            return ep.settingsRepository().configureDesktopLab()
+        }
         return when (val command = parseCommand(method, arg)) {
             ControlCommand.State -> handleState(ep)
             is ControlCommand.SetBackend -> handleSetBackend(ep, command.selection)

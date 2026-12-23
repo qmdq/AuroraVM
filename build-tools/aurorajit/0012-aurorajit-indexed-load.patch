@@ -1,0 +1,52 @@
+--- a/accel/henge/engine/core/translate.c
++++ b/accel/henge/engine/core/translate.c
+@@ -1170,4 +1170,11 @@
+                  (op.mode == HV_ADDR_POST || ((op.mode == HV_ADDR_OFFSET || op.mode == HV_ADDR_PRE) && op.imm == 0));
+     int addr = direct ? op.rn : A;
++    /* AuroraJIT indexed LDR X: both metadata loads can issue as soon as
++       the slot is ready. T becomes the addend, U remains the tag scratch.
++       With an exact 8-byte guard there is no OOL tag recheck needing T.
++       The guarded RAM access stays after CBNZ. Never use T for a stolen Rt. */
++    const int early_addend = !role && op.kind == HV_MEM_SINGLE && op.load &&
++        op.mode == HV_ADDR_REG && !op.vec && !op.align && !op.unpriv &&
++        !is_stolen(op.rt) && op.bytes == 8 && HV_TLB_ADJ == 7;
+     if (e->m && e->m->stats_interval) {
+         /* Where the fast path has anything left to save: a real load/store in
+@@ -1242,4 +1249,5 @@
+     uint32_t tlb = put_tlb_slot(e, T, addr, el_idx);
+     put(e, LDR_X(U, T, tlb + (op.store ? 8 : 0)));
++    if (early_addend) put(e, LDR_X(T, T, tlb + 24));
+     put(e, SUB_X(U, addr, U));
+     int host_align = (op.align || op.kind == HV_MEM_ORDERED) && op.bytes > 1;
+@@ -1269,5 +1277,5 @@
+                      .tag_off = tlb + (op.store ? 8 : 0), .retry = retry, .rflags = rflags});
+     slow = e->nool - 1;
+-    put(e, LDR_X(U, T, tlb + 24));
++    if (!early_addend) put(e, LDR_X(U, T, tlb + 24));
+     }
+     /* Single loads and stores take [addr, addend] directly; the rest want the host address in A. */
+@@ -1325,6 +1333,6 @@
+         else if (role) /* LDUR/STUR [A, #gimm] */
+             out = size << 30 | 0x38000000u | (uint32_t)op.vec << 26 | opc << 22 | ((uint32_t)gimm & 0x1ff) << 12 | (uint32_t)A << 5 | rt;
+-        else /* LDR/STR (register), LSL #0: [addr, U] */
+-            out = size << 30 | 0x38206800u | (uint32_t)op.vec << 26 | opc << 22 | (uint32_t)U << 16 | (uint32_t)addr << 5 | rt;
++        else /* LDR/STR (register), LSL #0 */
++            out = size << 30 | 0x38206800u | (uint32_t)op.vec << 26 | opc << 22 | (uint32_t)(early_addend ? T : U) << 16 | (uint32_t)addr << 5 | rt;
+         break;
+     }
+--- a/accel/henge/engine/core/dispatch.c
++++ b/accel/henge/engine/core/dispatch.c
+@@ -350,5 +350,5 @@
+    position dependent. */
+ #define AOT_MAGIC 0x48454e414f544331ull /* "HENAOTC1" */
+-#define AOT_VER   0x41550003u /* AuroraJIT page8: incompatible TLB tag ABI */
++#define AOT_VER   0x41550005u /* AuroraJIT page8: incompatible TLB tag ABI */
+ 
+ typedef struct AotRec {
+@@ -2055,5 +2055,5 @@
+             if (!aurora_reported) {
+                 aurora_reported = 1;
+-                fprintf(stderr, "aurorajit: executed page8-v3 split-wx\n");
++                fprintf(stderr, "aurorajit: executed indexed-v5 split-wx\n");
+             }
+             if (inw && getenv("HENGE_AUTH_TRACE")) {

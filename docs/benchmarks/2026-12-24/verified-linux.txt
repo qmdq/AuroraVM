@@ -1,0 +1,36 @@
+Installed lab UID 10304
+Engine SHA256 59920cc5936324ea3f40f653651f769e9ee1d6cc56c93f759049aac3821a3394
+QEMU emulator version 11.1.3 (henge-11.1.3-62ba5dddda)
+
+Copyright (c) 2003-2026 Fabrice Bellard and the QEMU Project developers
+Accelerators supported in QEMU binary:
+
+henge
+
+nitro
+
+tcg
+tcg AURORA:PASS
+henge henge-vcpu: cpu0 thread start (pc=0)
+
+aurorajit: executed poll-qalign-v7 split-wx
+
+AURORA:PASS
+tcg AURORA_LINUX_ARM64_PID1_READY
+
+
+[    1.088228] reboot: Power down
+henge  eoir=58 sgi1r=2 asgi1r=0 ctlr=5 igrpen=1 pmr=9 other=768 last_other=0x632 W
+
+henge-icc-ops: iar=219 eoir=218 sgi1r=2 asgi1r=0 ctlr=5 igrpen=1 pmr=9 other=1024 last_other=0x6f8 W
+
+henge-icc-other: op0=3 op1=3 crn=14 crm=3 op2=2 W
+
+henge-icc-ops: iar=256 eoir=255 sgi1r=2 asgi1r=0 ctlr=5 igrpen=1 pmr=9 other=1093 last_other=0x633 R
+
+henge-icc-ops: iar=256 eoir=256 sgi1r=2 asgi1r=0 ctlr=5 igrpen=1 pmr=9 other=1093 last_other=0x633 W
+
+AURORA_LINUX_ARM64_PID1_READY
+
+
+[    0.443707] reboot: Power down

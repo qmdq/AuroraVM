@@ -1,0 +1,308 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#include "machine.h"
+#include "dispatch.h"
+#include "classify.h"
+#include "mmu.h"
+#include <dlfcn.h>
+#include <inttypes.h>
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/time.h>
+#include <time.h>
+#include <ucontext.h>
+
+extern uint64_t aurora_compute(uint64_t, uint64_t, uint64_t);
+extern uint64_t aurora_memory(uint64_t, uint64_t, uint64_t);
+extern uint64_t aurora_straight(uint64_t, uint64_t, uint64_t);
+extern uint64_t aurora_load(uint64_t, uint64_t, uint64_t);
+extern uint64_t aurora_pageend(uint64_t, uint64_t, uint64_t);
+extern uint64_t aurora_narrow(uint64_t, uint64_t, uint64_t);
+extern const unsigned char aurora_narrow_end[];
+extern uint64_t aurora_pairload(uint64_t, uint64_t, uint64_t);
+extern uint64_t aurora_vec_load(uint64_t, uint64_t, uint64_t);
+extern const unsigned char aurora_compute_end[], aurora_memory_end[], aurora_straight_end[], aurora_load_end[], aurora_pageend_end[], aurora_pairload_end[], aurora_vec_load_end[];
+
+/* Standalone harness only: QEMU's optional shadow-GIC instrumentation is absent.
+ * Not a substitute for GIC or an implementation used by the VM. */
+int henge_gic_instr_active(void) { return 0; }
+int henge_shadow_bb(HvCpu *cpu) { (void)cpu; abort(); }
+
+enum { CODE = 0x10000, DATA = 0x20000, STOP = 0x11000, DATA_BYTES = 0x10000, SAMPLES = 32768 };
+typedef uint64_t (*Fixture)(uint64_t, uint64_t, uint64_t);
+static uintptr_t samples[SAMPLES];
+enum { DEPTH = 12 };
+static uintptr_t callers[SAMPLES][DEPTH];
+static uintptr_t stack_lo, stack_hi, jit_lo, jit_hi;
+static volatile sig_atomic_t nsamples;
+static unsigned char altstack[65536] __attribute__((aligned(16)));
+static void sample_pc(int sig, siginfo_t *info, void *context) {
+    (void)sig; (void)info;
+    sig_atomic_t i = nsamples;
+    if (i < SAMPLES) {
+        mcontext_t *mc = &((ucontext_t *)context)->uc_mcontext;
+        samples[i] = mc->pc;
+        /* Host frame records only. In a translated block both SP and x29
+           can be guest values. Never walk that stack or symbolize in-handler. */
+        if ((mc->pc < jit_lo || mc->pc >= jit_hi) &&
+            mc->sp >= stack_lo && mc->sp < stack_hi) {
+            uintptr_t fp = mc->regs[29], bottom = mc->sp;
+            for (int j=0; j<DEPTH && fp>=bottom && fp<=stack_hi-16 && !(fp&15); j++) {
+                const uintptr_t *frame=(const uintptr_t *)fp;
+                callers[i][j]=frame[1];
+                bottom=fp+16;
+                fp=frame[0];
+            }
+        }
+        nsamples = i + 1;
+    }
+}
+static int sampler(int enable) {
+    if (enable) {
+        pthread_attr_t attr;
+        void *base;
+        size_t size;
+        if (pthread_getattr_np(pthread_self(), &attr) ||
+            pthread_attr_getstack(&attr, &base, &size)) return -1;
+        pthread_attr_destroy(&attr);
+        stack_lo=(uintptr_t)base;
+        stack_hi=stack_lo+size;
+        stack_t ss = {.ss_sp=altstack,.ss_size=sizeof altstack};
+        struct sigaction sa = {.sa_sigaction=sample_pc,.sa_flags=SA_SIGINFO|SA_ONSTACK|SA_RESTART};
+        sigemptyset(&sa.sa_mask);
+        if (sigaltstack(&ss,NULL) || sigaction(SIGPROF,&sa,NULL)) return -1;
+    }
+    struct itimerval it = {0};
+    if (enable) it.it_value.tv_usec = it.it_interval.tv_usec = 1000;
+    return setitimer(ITIMER_PROF,&it,NULL);
+}
+static uint64_t now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC,&ts);
+    return (uint64_t)ts.tv_sec*1000000000+ts.tv_nsec;
+}
+static uint64_t reference(uint64_t x, uint64_t n) {
+    while(n--) { x ^= x<<13; x ^= x>>7; x ^= x<<17; }
+    return x;
+}
+
+static int run_load(HvCpu *cpu, uint64_t addr, uint64_t *result) {
+    cpu->pc=CODE; cpu->x[30]=STOP; cpu->x[0]=addr; cpu->x[2]=0;
+    int rc=hv_run(cpu);
+    *result=cpu->x[0];
+    return rc==HV_EXIT_HALT && cpu->pc==STOP;
+}
+
+/* Real stage-1 4KiB tables, non-identity mapping, TLBI and PAN fault. */
+static int validate_mmu(HvMachine *m, HvCpu *cpu, uint64_t *data) {
+    enum { PT=0x30000, VA=0x50000, VBAR=0x40000 };
+    uint64_t *pt=mmap(NULL,12288,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    if(pt==MAP_FAILED || hv_machine_add_ram(m,PT,12288,pt,0)) return 20;
+    pt[0]=(PT+4096)|3; pt[512]=(PT+8192)|3;
+    uint64_t *l3=pt+1024;
+    l3[CODE/4096]=CODE|0x403|(2u<<6); /* EL1 RO executable */
+    uint64_t attr=0x403|(1u<<6)|(UINT64_C(3)<<53); /* EL0 RW, no execute */
+    l3[VA/4096]=DATA|attr;
+    cpu->ttbr0_el1=PT;cpu->tcr_el1=25;cpu->mair_el1=0xff;cpu->sctlr_el1|=1;
+    cpu->vbar_el1=VBAR;m->stop_pc2=VBAR+0x200;hv_tlb_flush(cpu);
+    uint64_t x;
+    if(!run_load(cpu,VA+8,&x)||x!=data[1]) return 21;
+    /* Map the same VA to a different physical page. Use real TLBI helper. */
+    l3[VA/4096]=(DATA+4096)|attr;hv_tlb_flush_va(cpu,VA);
+    if(!run_load(cpu,VA+8,&x)||x!=data[513]) return 22;
+    cpu->pstate_extra|=HV_PSTATE_PAN;hv_tlb_flush(cpu);
+    if(run_load(cpu,VA+8,&x) || cpu->pc!=VBAR+0x200 || cpu->far_el1!=VA+8 ||
+        cpu->elr_el1!=CODE || (cpu->esr_el1>>26)!=0x25 || (cpu->esr_el1&63)!=0xf || x!=VA+8) {
+        fprintf(stderr,"unexpected PAN fault: pc=%"PRIx64" esr=%"PRIx64" far=%"PRIx64" x0=%"PRIx64"\n",cpu->pc,cpu->esr_el1,cpu->far_el1,x);return 23;
+    }
+    cpu->pstate_extra&=~HV_PSTATE_PAN;l3[VA/4096]=0;hv_tlb_flush_va(cpu,VA);
+    if(run_load(cpu,VA+8,&x) || cpu->pc!=VBAR+0x200 || cpu->far_el1!=VA+8 || (cpu->esr_el1&63)!=7 || x!=VA+8) return 24;
+    /* Return to the original MMU-off configuration; rewrite translated code
+       through the machine's mediated physical write API, not a raw host store. */
+    cpu->sctlr_el1&=~UINT64_C(1);cpu->pstate_extra&=~HV_PSTATE_PAN;hv_tlb_flush(cpu);
+    const uint32_t mov42=0xd2800540; /* mov x0,#42 */
+    if(hv_phys_write(m,CODE,&mov42,4) || !run_load(cpu,DATA+8,&x) || x!=42) return 25;
+    puts("{\"mode\":\"validate\",\"correct\":true,\"split\":true,\"mmu\":\"4k nonidentity\",\"tlbi\":true,\"pan_fault\":true,\"translation_fault\":true,\"smc\":true}");
+    /* Keep page table mapping until machine teardown; process exit releases it. */
+    return 0;
+}
+
+typedef struct ThreadArgs {
+    pthread_barrier_t *barrier;HvCpu *cpu;Fixture fn;
+    uint64_t native_arg,guest_arg,n,arg2,result;int guest,rc;
+} ThreadArgs;
+static void *thread_run(void *ptr) {
+    ThreadArgs *a=ptr;
+    pthread_barrier_wait(a->barrier);
+    if(a->guest) {
+        a->cpu->pc=CODE;a->cpu->x[0]=a->guest_arg;a->cpu->x[1]=a->n;a->cpu->x[2]=a->arg2;a->cpu->x[30]=STOP;
+        a->rc=hv_run(a->cpu);a->result=a->cpu->x[0];
+        if(a->rc!=HV_EXIT_HALT||a->cpu->pc!=STOP) a->rc=-1;
+    } else a->result=a->fn(a->native_arg,a->n,a->arg2);
+    return NULL;
+}
+static uint64_t thread_round(ThreadArgs *a,int count,int guest) {
+    pthread_t threads[HV_MAX_CPUS];pthread_barrier_t barrier;
+    if(pthread_barrier_init(&barrier,NULL,count+1)) exit(26);
+    for(int i=0;i<count;i++) {a[i].barrier=&barrier;a[i].guest=guest;if(pthread_create(&threads[i],NULL,thread_run,&a[i])) exit(27);}
+    uint64_t t=now_ns();pthread_barrier_wait(&barrier);
+    for(int i=0;i<count;i++) if(pthread_join(threads[i],NULL)) exit(28);
+    pthread_barrier_destroy(&barrier);return now_ns()-t;
+}
+static int validate_smp(HvMachine *m,HvCpu *first,Fixture fn,uint64_t *data,uint64_t n,int mem,int count) {
+    ThreadArgs a[HV_MAX_CPUS]={0};uint64_t expected[HV_MAX_CPUS];
+    for(int i=0;i<count;i++) {
+        a[i].cpu=i?calloc(1,sizeof(HvCpu)):first;if(!a[i].cpu) return 29;
+        if(i) hv_cpu_reset_index(a[i].cpu,m,i);
+        a[i].fn=fn;a[i].n=n;a[i].arg2=mem?(123*i+17):0;
+        a[i].native_arg=mem?(uintptr_t)data:UINT64_C(0x123456789abcdef)+i;
+        a[i].guest_arg=mem?DATA:a[i].native_arg;
+    }
+    uint64_t nt=thread_round(a,count,0);
+    for(int i=0;i<count;i++) expected[i]=a[i].result;
+    uint64_t gt=thread_round(a,count,1);
+    for(int i=0;i<count;i++) if(a[i].rc==-1||a[i].result!=expected[i]) return 30;
+    printf("{\"mode\":\"%s\",\"iterations\":%"PRIu64",\"vcpus\":%d,\"native_ns\":%"PRIu64",\"guest_ns\":%"PRIu64",\"correct\":true,\"split\":true}\n",mem?"smp-memory":"smp-compute",n,count,nt,gt);
+    /* The process owns the machine and all vCPUs until exit. */
+    return 0;
+}
+
+/* One outstanding request at a time. Require both consumption of the kick
+   (a real device tick) and acknowledgement of the TLB/branch-cache work. */
+static uint64_t ticks;
+static unsigned finished;
+static uint64_t count_tick(HvMachine *m, HvCpu *cpu) {
+    (void)m; (void)cpu;
+    __atomic_add_fetch(&ticks,1,__ATOMIC_RELEASE);
+    return 0;
+}
+static void *poster(void *arg) {
+    HvCpu *cpu = arg;
+    for (int i=0;i<2000;i++) {
+        uint64_t seq=hv_cpu_post(cpu,i%2 ? HV_REQ_TLB_ALL : HV_REQ_IJC_RESET);
+        while (__atomic_load_n(&cpu->pc_state->ack_seq,__ATOMIC_ACQUIRE)<seq) sched_yield();
+        uint64_t old=__atomic_load_n(&ticks,__ATOMIC_ACQUIRE);
+        hv_cpu_kick(cpu);
+        while (__atomic_load_n(&ticks,__ATOMIC_ACQUIRE)==old) sched_yield();
+    }
+    __atomic_store_n(&finished,1,__ATOMIC_RELEASE);
+    return NULL;
+}
+static int validate_kicks(HvMachine *m, HvCpu *cpu) {
+    pthread_t p;
+    m->tick=count_tick;
+    if (pthread_create(&p,NULL,poster,cpu)) return 31;
+    uint64_t deadline=now_ns()+15000000000ull, rounds=0;
+    do {
+        cpu->pc=CODE; cpu->x[30]=STOP; cpu->x[0]=++rounds; cpu->x[1]=512;
+        if (hv_run(cpu)!=HV_EXIT_HALT || cpu->pc!=STOP ||
+            cpu->x[0]!=reference(rounds,512) || now_ns()>deadline) return 32;
+    } while (!__atomic_load_n(&finished,__ATOMIC_ACQUIRE));
+    if (pthread_join(p,NULL) || ticks<2000) return 33;
+    printf("{\"mode\":\"kicks\",\"correct\":true,\"split\":true,\"posted\":2000,\"ticks\":%"PRIu64",\"rounds\":%"PRIu64"}\n",ticks,rounds);
+    return 0;
+}
+int main(int argc, char **argv) {
+    const char *mode = argc>1 ? argv[1] : "compute";
+    uint64_t n = argc>2 ? strtoull(argv[2],NULL,10) : 1000000;
+    int kicks=!strcmp(mode,"kicks");
+    if (kicks) mode="compute";
+    int profile = argc>3 && !strcmp(argv[3],"profile");
+    int stats = argc>3 && !strcmp(argv[3],"stats");
+    int validate=!strcmp(mode,"validate"),smp=!strcmp(mode,"smp-memory")||!strcmp(mode,"smp-compute");
+    int count=smp&&argc>3?atoi(argv[3]):2;
+    int pair=!strcmp(mode,"pair-boundary"),vec=!strcmp(mode,"vec-boundary"),pageend=!strcmp(mode,"pageend"),narrow=!strcmp(mode,"narrow"),narrow_boundary=!strcmp(mode,"narrow-boundary");
+    int mem = !strcmp(mode,"memory")||!strcmp(mode,"smp-memory"), straight = !strcmp(mode,"straight"), boundary = !strcmp(mode,"boundary")||validate||pair||vec||narrow_boundary;
+    if ((!mem && !straight && !boundary && !smp && !pageend && !narrow && strcmp(mode,"compute")) || !n || n>1000000000 || (boundary && n>100000) || (smp&&(count<2||count>8||count>HV_MAX_CPUS))) return 2;
+    Fixture fn = narrow||narrow_boundary ? aurora_narrow : mem ? aurora_memory : straight ? aurora_straight : pair ? aurora_pairload : vec ? aurora_vec_load : boundary ? aurora_load : pageend ? aurora_pageend : aurora_compute;
+    const unsigned char *end = narrow||narrow_boundary ? aurora_narrow_end : mem ? aurora_memory_end : straight ? aurora_straight_end : pair ? aurora_pairload_end : vec ? aurora_vec_load_end : boundary ? aurora_load_end : pageend ? aurora_pageend_end : aurora_compute_end;
+    size_t bytes = (uintptr_t)end-(uintptr_t)fn;
+    HvMachine *m=calloc(1,sizeof *m);
+    HvCpu *cpu=calloc(1,sizeof *cpu);
+    unsigned char *code=mmap(NULL,4096,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    uint64_t *data=mmap(NULL,DATA_BYTES,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    if (!m || !cpu || code==MAP_FAILED || data==MAP_FAILED || bytes>4096) return 3;
+    memcpy(code,(const void *)(uintptr_t)fn,bytes);
+    for(size_t i=0;i<DATA_BYTES/8;i++) data[i]=(i+1)%(DATA_BYTES/8);
+    /* Neither variant may allocate an RWX mapping. */
+    setenv("HV_JIT_SPLIT","1",1);
+    unsetenv("HV_FM_WIN"); /* never bypass the validated TLB even if inherited */
+    if (hv_machine_init(m,16*1024*1024) || !m->jit.rw_diff ||
+        hv_machine_add_ram(m,CODE,4096,code,0) || hv_machine_add_ram(m,DATA,DATA_BYTES,data,0)) return 4;
+    hv_cpu_reset_index(cpu,m,0);
+    if(vec) {
+        /* Test unaligned vector data in Normal memory. MMU-off Device faults
+           are tested separately by the full-system smoke.S exception handler. */
+        enum { PT=0x30000 };
+        uint64_t *pt=mmap(NULL,12288,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+        if(pt==MAP_FAILED || hv_machine_add_ram(m,PT,12288,pt,0)) return 34;
+        pt[0]=(PT+4096)|3; pt[512]=(PT+8192)|3;
+        pt[1024+CODE/4096]=CODE|0x483;
+        for(int i=0;i<DATA_BYTES/4096;i++) pt[1024+DATA/4096+i]=(DATA+4096*i)|0x403;
+        cpu->ttbr0_el1=PT;cpu->tcr_el1=25;cpu->mair_el1=0xff;cpu->sctlr_el1|=1;
+        cpu->cpacr_el1=3u<<20;
+        hv_tlb_flush(cpu);
+    }
+    m->stop_pc=STOP;
+    m->stats_interval=stats?3600:0;
+    if(kicks) return validate_kicks(m,cpu);
+    if(validate) return validate_mmu(m,cpu,data);
+    if(smp) return validate_smp(m,cpu,fn,data,n,mem,count);
+    /* Give the final four bytes a nonzero value, distinct from the next page. */
+    if(narrow) { uint32_t value=0x12345678; memcpy((unsigned char *)data+4092,&value,4); }
+    uint64_t seed=UINT64_C(0x123456789abcdef), arg0=narrow?(uintptr_t)data+4092:pageend?(uintptr_t)data+4088:mem?(uintptr_t)data:seed;
+    uint64_t arg2=mem?DATA_BYTES/8-3:0;
+    uint64_t total=0, result=0, expected=0;
+    uint64_t repeats = straight||boundary?n:1;
+    /* Native oracle and exact same instruction stream, not a C optimizer comparison. */
+    uint64_t t0=now_ns();
+    for (uint64_t i=0;i<repeats;i++) {
+        size_t off=4096-16+(i%32)+4096*((i/32)%14);
+        result=fn(boundary?(uintptr_t)data+off:straight?seed+i:arg0,narrow_boundary?1:n,arg2); total+=result;
+    }
+    uint64_t native_ns=now_ns()-t0;
+    expected=total;
+    if ((!mem && !straight && !boundary && !pageend && !narrow && result!=reference(seed,n)) || (mem && result!=(arg2+n)%(DATA_BYTES/8)) || (pageend&&result!=data[511]*n) || (narrow&&result!=UINT64_C(0x12345678)*n)) return 5;
+    total=0;
+    jit_lo=(uintptr_t)m->jit.base;
+    jit_hi=jit_lo+m->jit.capacity*4;
+    if (profile && sampler(1)) {perror("sampler");return 6;}
+    t0=now_ns();
+    for (uint64_t i=0;i<repeats;i++) {
+        size_t off=4096-16+(i%32)+4096*((i/32)%14);
+        cpu->pc=CODE; cpu->x[30]=STOP;
+        cpu->x[0]=boundary?DATA+off:narrow?DATA+4092:pageend?DATA+4088:mem?DATA:straight?seed+i:seed; cpu->x[1]=narrow_boundary?1:n; cpu->x[2]=arg2;
+        int rc=hv_run(cpu);
+        if (rc!=HV_EXIT_HALT || cpu->pc!=STOP) {fprintf(stderr,"guest exit %d pc=%"PRIx64"\n",rc,cpu->pc);return 7;}
+        if (boundary) { uint64_t oracle=0,hi; memcpy(&oracle,(unsigned char *)data+off,narrow_boundary?4:8); if(pair||vec) {memcpy(&hi,(unsigned char *)data+off+8,8);oracle^=hi;} if(cpu->x[0]!=oracle) return 10; }
+        total+=cpu->x[0];
+    }
+    uint64_t guest_ns=now_ns()-t0;
+    if (profile && sampler(0)) return 8;
+    if (total!=expected) {fprintf(stderr,"differential mismatch: %"PRIu64" != %"PRIu64"\n",total,expected);return 9;}
+    printf("{\"mode\":\"%s\",\"iterations\":%"PRIu64",\"native_ns\":%"PRIu64",\"guest_ns\":%"PRIu64",\"guest_insns\":%"PRIu64",\"translations\":%"PRIu64",\"translated_insns\":%"PRIu64",\"inline_words\":%"PRIu64",\"memory_translated\":%"PRIu64",\"memory_inline_words\":%"PRIu64",\"refill_calls\":%"PRIu64",\"memory_helpers\":%"PRIu64",\"arena_words\":%zu,\"samples\":%d,\"split\":true,\"correct\":true}\n",mode,n,native_ns,guest_ns,boundary?n*(narrow_boundary?7:vec?5:pair?3:2):(pageend||narrow)?n*4+3:straight?n*4:mem?n*3+2:n*5+3,m->stats.translations,m->stats.translated_insns,m->stats.words_inline,m->stats.kind_insns[HV_INSN_MEMORY],m->stats.kind_words[HV_INSN_MEMORY],m->stats.refill_calls,m->stats.helper[1],m->jit.used,nsamples);
+    for (int i=0;i<nsamples;i++) {
+        uintptr_t p=samples[i], jit=(uintptr_t)m->jit.base;
+        Dl_info di;
+        if (p-jit < m->jit.capacity*4) printf("S jit %"PRIxPTR" %08x\n",p-jit,*(const uint32_t *)p);
+        else if (dladdr((void*)p,&di)) {
+            printf("S %s %"PRIxPTR,strrchr(di.dli_fname,'/')?strrchr(di.dli_fname,'/')+1:di.dli_fname,p-(uintptr_t)di.dli_fbase);
+            Dl_info host;
+            if (dladdr((void*)main,&host)) {
+                for (int j=0;j<DEPTH && callers[i][j];j++) {
+                    uintptr_t ret=callers[i][j]-4;
+                    if (dladdr((void*)ret,&di) && di.dli_fbase==host.dli_fbase)
+                        printf(" %"PRIxPTR,ret-(uintptr_t)host.dli_fbase);
+                }
+            }
+            putchar('\n');
+        }
+        else puts("S unknown 0");
+    }
+    hv_machine_free(m);free(m);free(cpu);munmap(code,4096);munmap(data,DATA_BYTES);
+    return 0;
+}

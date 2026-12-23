@@ -1,0 +1,64 @@
+--- a/accel/henge/engine/core/memop.h
++++ b/accel/henge/engine/core/memop.h
+@@ -42,4 +42,11 @@
+ } HvMemOp;
+ 
++/* Q-register single transfers require alignment in the EL1 MMU-off
++   Device regime. Keep SCTLR checks in the helper, not in cached flags. */
++static inline int hv_single_q(const HvMemOp *op) {
++    return op->vec && op->bytes == 16 &&
++           (op->kind == HV_MEM_SINGLE || op->kind == HV_MEM_LITERAL);
++}
++
+ /* Returns 0, or -1 if the encoding is unallocated or a feature we do not expose. */
+ int hv_mem_decode(uint32_t insn, HvMemOp *op);
+--- a/accel/henge/engine/core/translate.c
++++ b/accel/henge/engine/core/translate.c
+@@ -1225,5 +1225,5 @@
+     static int fm_win = -1;
+     if (fm_win < 0) fm_win = getenv("HV_FM_WIN") != NULL;
+-    if (fm_win && (e->flags & HV_BLOCK_EL1) && op.load && op.kind == HV_MEM_SINGLE &&
++    if (fm_win && !hv_single_q(&op) && (e->flags & HV_BLOCK_EL1) && op.load && op.kind == HV_MEM_SINGLE &&
+         !rmw && !op.unpriv && !op.align && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST &&
+         (op.vec || !is_stolen(op.rt))) {
+@@ -1251,5 +1251,5 @@
+     if (early_addend) put(e, LDR_X(T, T, tlb + 24));
+     put(e, SUB_X(U, addr, U));
+-    int host_align = (op.align || op.kind == HV_MEM_ORDERED) && op.bytes > 1;
++    int host_align = (op.align || hv_single_q(&op) || op.kind == HV_MEM_ORDERED) && op.bytes > 1;
+     if (host_align) {
+         /* and U, U, #~(((1 << HV_TLB_PAGE_BITS) - 1) & ~(bytes-1)) after taking the adjustment back off:
+@@ -2073,5 +2073,5 @@
+    loads and stores; anything else ends every group. */
+ static int group_op(const HvMemOp *op) {
+-    return (op->kind == HV_MEM_SINGLE || op->kind == HV_MEM_PAIR) && !op->align && !op->unpriv &&
++    return !hv_single_q(op) && (op->kind == HV_MEM_SINGLE || op->kind == HV_MEM_PAIR) && !op->align && !op->unpriv &&
+            (op->mode == HV_ADDR_OFFSET || op->mode == HV_ADDR_PRE || op->mode == HV_ADDR_POST) &&
+            (op->rn == 31 || !is_stolen(op->rn)) && op->bytes <= 64;
+--- a/accel/henge/engine/core/memop.c
++++ b/accel/henge/engine/core/memop.c
+@@ -683,4 +683,8 @@
+         break;
+     default: {
++        /* A miss must fault before any RAM/MMIO access or writeback.
++           With M=1,A=0, ordinary unaligned RAM still uses hv_vmem_xfer. */
++        if (hv_single_q(&op) && (va & 15) && (cpu->sctlr_el1 & 3) != 1)
++            return alignment_fault(cpu, va, op.store, pc);
+         if (op.align && !(op.kind == HV_MEM_ORDERED && (cpu->sctlr_el1 & (1u << 6))) && (va & (op.bytes - 1)))
+             return alignment_fault(cpu, va, op.store, pc);
+--- a/accel/henge/engine/core/dispatch.c
++++ b/accel/henge/engine/core/dispatch.c
+@@ -350,5 +350,5 @@
+    position dependent. */
+ #define AOT_MAGIC 0x48454e414f544331ull /* "HENAOTC1" */
+-#define AOT_VER   0x41550005u /* AuroraJIT page8: incompatible TLB tag ABI */
++#define AOT_VER   0x41550007u /* AuroraJIT page8: incompatible TLB tag ABI */
+ 
+ typedef struct AotRec {
+@@ -2061,5 +2061,5 @@
+             if (!aurora_reported) {
+                 aurora_reported = 1;
+-                fprintf(stderr, "aurorajit: executed poll-v6 split-wx\n");
++                fprintf(stderr, "aurorajit: executed poll-qalign-v7 split-wx\n");
+             }
+             if (inw && getenv("HENGE_AUTH_TRACE")) {

@@ -1,0 +1,445 @@
+--- /dev/null
++++ b/accel/henge/engine/core/aurora_adpf.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef AURORA_ADPF_H
++#define AURORA_ADPF_H
++#include <stdint.h>
++typedef struct HvAdpf HvAdpf;
++typedef struct {
++    uint64_t start_ns, cpu_ns;
++    unsigned count;
++} HvAdpfBatch;
++#define HV_ADPF_BATCH_EXITS 32u
++HvAdpf *hv_adpf_create(unsigned ncpus);
++void hv_adpf_destroy(HvAdpf *a);
++void hv_adpf_bind(HvAdpf *a, unsigned index);
++void hv_adpf_unbind(HvAdpf *a, unsigned index);
++int hv_adpf_ready(HvAdpf *a);
++void hv_adpf_batch_begin(HvAdpfBatch *b);
++void hv_adpf_batch_end(HvAdpf *a, unsigned index, HvAdpfBatch *b);
++static inline void hv_adpf_batch_cancel(HvAdpfBatch *b)
++{
++    b->start_ns = 0;
++    b->count = 0;
++}
++#endif
+--- /dev/null
++++ b/accel/henge/engine/core/aurora_adpf.c
+@@ -0,0 +1,253 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/* Android ADPF for QEMU's actual Henge vCPU threads. No binder calls on
++ * a vCPU, and one bounded, lossy mailbox per CPU rather than a queue. */
++#include "aurora_adpf.h"
++#ifdef __ANDROID__
++#include <stdbool.h>
++#include <android/performance_hint.h>
++/* NDK r27 thermal header uses C++-style names even in C. */
++typedef enum AThermalStatus AThermalStatus;
++typedef struct AThermalHeadroomThreshold AThermalHeadroomThreshold;
++#include <android/thermal.h>
++#include <dlfcn.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++
++#define NS_MS 1000000ull
++#define CALIBRATE 8
++#define IDLE_NS (500 * NS_MS)
++typedef struct {
++    _Atomic uint64_t token;   /* generation:tid, tid=0 means unbound */
++    _Atomic uint64_t sample;  /* generation:wall ns; last sample wins */
++    /* Below is owned exclusively by the worker. */
++    uint64_t seen, last, calibration[CALIBRATE];
++    unsigned n, reported;
++    int failed;
++    APerformanceHintSession *session;
++} Slot;
++struct HvAdpf {
++    _Atomic unsigned refs, stop, ready;
++    unsigned ncpus;
++    uint64_t target;
++    Slot slots[];
++};
++
++static uint64_t now(clockid_t clock)
++{
++    struct timespec t;
++    if (clock_gettime(clock, &t) != 0) return 0;
++    return (uint64_t)t.tv_sec * 1000000000ull + t.tv_nsec;
++}
++static void release(HvAdpf *a)
++{
++    if (atomic_fetch_sub(&a->refs, 1) == 1) free(a);
++}
++static uint64_t clamp_target(uint64_t ns)
++{
++    if (ns < 50000) return 50000;
++    if (ns > 100 * NS_MS) return 100 * NS_MS;
++    return ns;
++}
++static uint64_t target_for(HvAdpf *a, Slot *s)
++{
++    if (a->target) return a->target;
++    for (unsigned i = 1; i < CALIBRATE; ++i) {
++        uint64_t x = s->calibration[i];
++        unsigned j = i;
++        while (j && s->calibration[j-1] > x) {
++            s->calibration[j] = s->calibration[j-1]; --j;
++        }
++        s->calibration[j] = x;
++    }
++    /* A modest 10% improvement goal, not a fabricated frame deadline. */
++    return clamp_target(s->calibration[CALIBRATE/2] * 9 / 10);
++}
++static void *worker(void *opaque)
++{
++    HvAdpf *a = opaque;
++    void *lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
++    if (!lib) goto done;
++    /* Explicit ABI-compatible types: even typeof(&APerformanceHint_...)
++       triggers Clang availability errors when targeting Android API <33.
++       Never refer to the declarations of the dynamically loaded functions. */
++    typedef APerformanceHintManager *(*GetManager)(void);
++    typedef APerformanceHintSession *(*CreateSession)(
++        APerformanceHintManager *, const int32_t *, size_t, int64_t);
++    typedef int64_t (*GetUpdateRate)(APerformanceHintManager *);
++    typedef int (*ReportDuration)(APerformanceHintSession *, int64_t);
++    typedef void (*CloseSession)(APerformanceHintSession *);
++    typedef AThermalManager *(*AcquireThermal)(void);
++    typedef AThermalStatus (*GetThermalStatus)(AThermalManager *);
++    typedef void (*ReleaseThermal)(AThermalManager *);
++#define LOAD(type, name) type p_##name = (type)dlsym(lib, #name)
++    LOAD(GetManager, APerformanceHint_getManager);
++    LOAD(CreateSession, APerformanceHint_createSession);
++    LOAD(GetUpdateRate, APerformanceHint_getPreferredUpdateRateNanos);
++    LOAD(ReportDuration, APerformanceHint_reportActualWorkDuration);
++    LOAD(CloseSession, APerformanceHint_closeSession);
++    LOAD(AcquireThermal, AThermal_acquireManager);
++    LOAD(GetThermalStatus, AThermal_getCurrentThermalStatus);
++    LOAD(ReleaseThermal, AThermal_releaseManager);
++#undef LOAD
++    if (!p_APerformanceHint_getManager || !p_APerformanceHint_createSession ||
++        !p_APerformanceHint_getPreferredUpdateRateNanos ||
++        !p_APerformanceHint_reportActualWorkDuration || !p_APerformanceHint_closeSession ||
++        !p_AThermal_acquireManager || !p_AThermal_getCurrentThermalStatus ||
++        !p_AThermal_releaseManager) goto unload;
++    APerformanceHintManager *manager = p_APerformanceHint_getManager();
++    if (!manager) goto unload;
++    AThermalManager *thermal = p_AThermal_acquireManager();
++    if (!thermal) goto unload;
++    int64_t rate = p_APerformanceHint_getPreferredUpdateRateNanos(manager);
++    if (rate <= 0) goto end;
++    /* Do not send more often than the platform's preferred rate. */
++    uint64_t period = rate > 20 * NS_MS ? (uint64_t)rate : 20 * NS_MS;
++    if (period > 1000 * NS_MS) goto end;
++    const struct timespec sleep_time = {period / 1000000000ull, period % 1000000000ull};
++    uint64_t idle_ns = period * 3 > IDLE_NS ? period * 3 : IDLE_NS;
++    uint64_t next_thermal = 0;
++    int cool = 0;
++    while (!atomic_load(&a->stop)) {
++        uint64_t t = now(CLOCK_MONOTONIC);
++        if (t >= next_thermal) {
++            int status = p_AThermal_getCurrentThermalStatus(thermal);
++            cool = status >= ATHERMAL_STATUS_NONE && status < ATHERMAL_STATUS_SEVERE;
++            atomic_store(&a->ready, cool);
++            next_thermal = t + 1000 * NS_MS;
++        }
++        for (unsigned i = 0; i < a->ncpus; ++i) {
++            Slot *s = &a->slots[i];
++            uint64_t token = atomic_load(&s->token);
++            uint64_t sample = atomic_exchange(&s->sample, 0);
++            if (token != s->seen || !cool || (s->last && t - s->last > idle_ns)) {
++                if (s->session) p_APerformanceHint_closeSession(s->session);
++                s->session = NULL;
++                s->n = s->reported = s->failed = 0;
++                s->last = 0;
++                s->seen = token;
++            }
++            if (!cool || !(uint32_t)token || !sample ||
++                (sample >> 32) != (token >> 32) || token != atomic_load(&s->token))
++                continue;
++            s->last = t;
++            uint64_t duration = (uint32_t)sample;
++            if (s->failed) continue;
++            if (!s->session) {
++                s->calibration[s->n++] = duration;
++                if (s->n != CALIBRATE) continue;
++                int32_t tid = (int32_t)token;
++                uint64_t target = target_for(a, s);
++                s->session = p_APerformanceHint_createSession(manager, &tid, 1, target);
++                if (!s->session) { s->failed = 1; continue; }
++                if (token != atomic_load(&s->token)) {
++                    p_APerformanceHint_closeSession(s->session);
++                    s->session = NULL; s->n = 0; continue;
++                }
++                fprintf(stderr, "aurora-adpf: vcpu=%u tid=%d target_ns=%llu\n",
++                        i, tid, (unsigned long long)target);
++                /* Calibration preceded the session; only report new work. */
++                continue;
++            }
++            if (p_APerformanceHint_reportActualWorkDuration(s->session, duration) != 0) {
++                p_APerformanceHint_closeSession(s->session);
++                s->session = NULL; s->failed = 1; continue;
++            }
++            if (!s->reported++) {
++                fprintf(stderr, "aurora-adpf: vcpu=%u actual_ns=%llu report accepted\n",
++                        i, (unsigned long long)duration);
++            }
++        }
++        nanosleep(&sleep_time, NULL);
++    }
++end:
++    atomic_store(&a->ready, 0);
++    for (unsigned i = 0; i < a->ncpus; ++i)
++        if (a->slots[i].session) p_APerformanceHint_closeSession(a->slots[i].session);
++    p_AThermal_releaseManager(thermal);
++unload:
++    dlclose(lib);
++done:
++    release(a);
++    return NULL;
++}
++
++HvAdpf *hv_adpf_create(unsigned ncpus)
++{
++    const char *enable = getenv("HV_ADPF_VCPU");
++    if (!enable || strcmp(enable, "1") || !ncpus || ncpus > 256) return NULL;
++    HvAdpf *a = calloc(1, sizeof(*a) + ncpus * sizeof(Slot));
++    if (!a) return NULL;
++    a->ncpus = ncpus;
++    atomic_init(&a->refs, 2);
++    atomic_init(&a->stop, 0);
++    atomic_init(&a->ready, 0);
++    for (unsigned i = 0; i < ncpus; ++i) {
++        atomic_init(&a->slots[i].token, 0);
++        atomic_init(&a->slots[i].sample, 0);
++    }
++    const char *target = getenv("HV_ADPF_TARGET_US");
++    if (target) {
++        char *end;
++        unsigned long v = strtoul(target, &end, 10);
++        if (*target && !*end && v >= 50 && v <= 100000) a->target = v * 1000ull;
++    }
++    pthread_attr_t attr;
++    if (pthread_attr_init(&attr)) { free(a); return NULL; }
++    pthread_t thread;
++    int err = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++    if (!err) err = pthread_create(&thread, &attr, worker, a);
++    pthread_attr_destroy(&attr);
++    if (err) { free(a); return NULL; }
++    return a;
++}
++void hv_adpf_destroy(HvAdpf *a)
++{
++    if (a) { atomic_store(&a->stop, 1); release(a); }
++}
++static void set_tid(HvAdpf *a, unsigned index, uint32_t tid)
++{
++    if (!a || index >= a->ncpus) return;
++    Slot *s = &a->slots[index];
++    uint64_t old = atomic_load(&s->token);
++    atomic_store(&s->sample, 0);
++    atomic_store(&s->token, ((old & 0xffffffff00000000ull) + (1ull << 32)) | tid);
++}
++void hv_adpf_bind(HvAdpf *a, unsigned index) { set_tid(a, index, gettid()); }
++void hv_adpf_unbind(HvAdpf *a, unsigned index) { set_tid(a, index, 0); }
++int hv_adpf_ready(HvAdpf *a) { return atomic_load_explicit(&a->ready, memory_order_relaxed); }
++void hv_adpf_batch_begin(HvAdpfBatch *b)
++{
++    b->cpu_ns = now(CLOCK_THREAD_CPUTIME_ID);
++    b->start_ns = now(CLOCK_MONOTONIC);
++    b->count = 0;
++}
++void hv_adpf_batch_end(HvAdpf *a, unsigned index, HvAdpfBatch *b)
++{
++    uint64_t wall = now(CLOCK_MONOTONIC), cpu = now(CLOCK_THREAD_CPUTIME_ID);
++    uint64_t start = b->start_ns, start_cpu = b->cpu_ns;
++    hv_adpf_batch_cancel(b);
++    if (!start || !start_cpu || wall <= start || cpu < start_cpu || index >= a->ncpus ||
++        !hv_adpf_ready(a)) return;
++    wall -= start; cpu -= start_cpu;
++    /* Ignore pauses, sleep, and long/preempted work rather than boost idle. */
++    if (wall > 100 * NS_MS || cpu < wall / 2) return;
++    Slot *s = &a->slots[index];
++    uint64_t token = atomic_load(&s->token);
++    if ((uint32_t)token)
++        atomic_store(&s->sample, (token & 0xffffffff00000000ull) | wall);
++}
++#else
++HvAdpf *hv_adpf_create(unsigned ncpus) { (void)ncpus; return 0; }
++void hv_adpf_destroy(HvAdpf *a) { (void)a; }
++void hv_adpf_bind(HvAdpf *a, unsigned i) { (void)a; (void)i; }
++void hv_adpf_unbind(HvAdpf *a, unsigned i) { (void)a; (void)i; }
++int hv_adpf_ready(HvAdpf *a) { (void)a; return 0; }
++void hv_adpf_batch_begin(HvAdpfBatch *b) { (void)b; }
++void hv_adpf_batch_end(HvAdpf *a, unsigned i, HvAdpfBatch *b)
++{ (void)a; (void)i; (void)b; }
++#endif
+--- a/accel/henge/engine/core/machine.h
++++ b/accel/henge/engine/core/machine.h
+@@ -7,6 +7,7 @@
+ 
+ #include "cpu.h"
+ #include "aot.h"
++#include "aurora_adpf.h"
+ #include "jit_region.h"
+ 
+ /* Guest physical memory: RAM regions backed by host memory, and MMIO regions
+@@ -285,6 +286,7 @@
+     int nmmio;
+ 
+     HvJitRegion jit;
++    HvAdpf *aurora_adpf;
+     HvBlock *hash[HV_BLOCK_HASH];
+     /* Advisory, bounded compile ownership for cold blocks. Never a guest lock. */
+     uint8_t aurora_compile_claim[256];
+--- a/accel/henge/engine/core/machine.c
++++ b/accel/henge/engine/core/machine.c
+@@ -116,6 +116,7 @@
+         pthread_cond_init(&p->wake_cv, NULL);
+         pthread_mutex_init(&p->req_mu, NULL);
+     }
++    m->aurora_adpf = hv_adpf_create(HV_MAX_CPUS);
+     return 0;
+ }
+ 
+@@ -308,6 +309,7 @@
+ }
+ 
+ void hv_machine_free(HvMachine *m) {
++    hv_adpf_destroy(m->aurora_adpf);
+     hv_aot_file_close(m);
+     pthread_rwlock_destroy(&m->aot_rw);
+     hv_jit_region_close(&m->jit);
+--- a/accel/henge/engine/core/dispatch.c
++++ b/accel/henge/engine/core/dispatch.c
+@@ -1778,6 +1778,9 @@
+ static int run_loop(HvCpu *cpu, int one) {
+     HvMachine *m = cpu->m;
+     uint32_t since_tick = 0;
++    HvAdpf *adpf = one ? NULL : m->aurora_adpf;
++    HvAdpfBatch batch = {0};
++    unsigned adpf_retry = 0;
+     unsigned compile_retry_budget = 2;
+     uint64_t next_due = 0; /* host time of this CPU's next timer event, from its last tick (0: none armed) */
+     uint64_t last_fault = ~0ull, prev_pc = 0;
+@@ -1790,6 +1793,7 @@
+     unpark(cpu);
+     for (;;) {
+         if (__atomic_load_n(&m->flush_pending, __ATOMIC_SEQ_CST) || __atomic_load_n(&m->stw_active, __ATOMIC_SEQ_CST)) {
++            hv_adpf_batch_cancel(&batch);
+             stop_the_world(cpu);
+             pending_chain = NULL;
+             prev_b = NULL;
+@@ -1798,10 +1802,16 @@
+         hv_cpu_process_requests(cpu);
+         if (cpu->halted) return HV_EXIT_HALT;
+         if (cpu->off) {
++            hv_adpf_batch_cancel(&batch);
+             wait_while_off(cpu); /* comes back after CPU_ON, reset to its entry point */
+             pending_chain = NULL;
+             last_reason = HV_EXIT_EXCEPTION;
+             continue;
++        }
++        if (adpf && !batch.start_ns && !(adpf_retry++ & 31) && hv_adpf_ready(adpf)) {
++            hv_fp_leave(cpu);
++            hv_adpf_batch_begin(&batch);
++            hv_fp_enter(cpu);
+         }
+         /* Someone asked the CPU to leave (the 1 ms kicker, a device, an invalidation): service devices now. */
+         int kicked = __atomic_exchange_n(&cpu->exit_req, 0, __ATOMIC_RELAXED) != 0;
+@@ -1877,6 +1887,7 @@
+            and new blocks may have it now: chaining it would rewrite one of theirs. */
+         if (m->stats.block_flushes != flushes) pending_chain = NULL;
+         if (compile_retry) {
++            hv_adpf_batch_cancel(&batch);
+             /* Do not hold a translation lock or wait on another vCPU. */
+             sched_yield();
+             continue;
+@@ -2029,6 +2040,15 @@
+                             (unsigned long long)cpu->pc, (unsigned long long)cpu->sp, cpu->spsel);
+             }
+             hv_enter(cpu, b->code);
++            if (batch.start_ns) {
++                if (cpu->exit_reason == HV_EXIT_WFI || cpu->exit_reason == HV_EXIT_FLUSH) {
++                    hv_adpf_batch_cancel(&batch);
++                } else if (++batch.count == HV_ADPF_BATCH_EXITS) {
++                    hv_fp_leave(cpu);
++                    hv_adpf_batch_end(adpf, cpu->index, &batch);
++                    hv_fp_enter(cpu);
++                }
++            }
+             /* One execution receipt per vCPU thread, only after translated
+                code actually returns. Never infer activation from argv. */
+             static _Thread_local int aurora_reported;
+--- a/accel/henge/henge-engine.c
++++ b/accel/henge/henge-engine.c
+@@ -60,6 +60,15 @@
+ /* ------------------------------------------------------------------ */
+ /* Machine                                                             */
+ /* ------------------------------------------------------------------ */
++
++void hv_engine_adpf_bind(HvCpu *cpu)
++{
++    hv_adpf_bind(cpu->m->aurora_adpf, cpu->index);
++}
++void hv_engine_adpf_unbind(HvCpu *cpu)
++{
++    hv_adpf_unbind(cpu->m->aurora_adpf, cpu->index);
++}
+ 
+ HvMachine *hv_engine_machine_new(size_t jit_bytes)
+ {
+--- a/include/system/henge-engine.h
++++ b/include/system/henge-engine.h
+@@ -96,6 +96,8 @@
+  * every vCPU alias m->cpus[0] (that bug cost a day in test_smc_mp: two CPUs
+  * shared one whint array and protect_code squashed both). */
+ HvCpu *hv_engine_cpu_new(HvMachine *m, uint32_t index);
++void hv_engine_adpf_bind(HvCpu *cpu);
++void hv_engine_adpf_unbind(HvCpu *cpu);
+ 
+ void hv_engine_cpu_set_mpidr(HvCpu *cpu, uint64_t mpidr);
+ 
+--- a/accel/henge/henge-accel-ops.c
++++ b/accel/henge/henge-accel-ops.c
+@@ -738,6 +738,7 @@
+      */
+     henge_timer_setup(henge_accel_machine(), ARM_CPU(cs)->gt_cntfrq_hz);
+ 
++    hv_engine_adpf_bind(cpu);
+     cpu_thread_signal_created(cs);
+     qemu_guest_random_seed_thread_part2(cs->random_seed);
+ 
+@@ -1116,6 +1117,7 @@
+      * "info registers" see what the guest actually did.
+      */
+     hv_engine_save_state(&ARM_CPU(cs)->env, cpu);
++    hv_engine_adpf_unbind(cpu);
+ 
+     cpu_thread_signal_destroyed(cs);
+     bql_unlock();
+--- a/accel/henge/meson.build
++++ b/accel/henge/meson.build
+@@ -42,6 +42,7 @@
+   henge_engine_lib = static_library('henge-engine',
+     files(
+       'engine/core/classify.c',
++      'engine/core/aurora_adpf.c',
+       'engine/core/dispatch.c',
+       'engine/core/exception.c',
+       'engine/core/machine.c',
+@@ -84,7 +85,7 @@
+     # a libatomic call on aarch64, not an inline ldxp/stxp sequence, because
+     # 16-byte atomics are not lock-free at every -march.  QEMU itself never
+     # needs libatomic, so nothing else in the tree pulls it in.
+-    dependencies: cc.find_library('atomic'),
++    dependencies: [cc.find_library('atomic'), cc.find_library('dl', required: false)],
+   ))
+ endif
+ 

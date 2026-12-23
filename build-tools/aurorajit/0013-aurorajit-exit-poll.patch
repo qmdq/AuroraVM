@@ -1,0 +1,22 @@
+--- a/accel/henge/engine/core/dispatch.c
++++ b/accel/henge/engine/core/dispatch.c
+@@ -1815,5 +1815,11 @@
+         }
+         /* Someone asked the CPU to leave (the 1 ms kicker, a device, an invalidation): service devices now. */
+-        int kicked = __atomic_exchange_n(&cpu->exit_req, 0, __ATOMIC_RELAXED) != 0;
++        /* Only this vCPU consumes exit_req. A zero observation needs no
++           write to the shared cache line. A racing producer leaves its bit
++           set for the checked chain exit / next dispatch. Keep the exchange
++           for nonzero requests so concurrent kicks still coalesce atomically.
++           Request/TLBI processing above remains unconditional. */
++        int kicked = __atomic_load_n(&cpu->exit_req, __ATOMIC_ACQUIRE) != 0 &&
++                     __atomic_exchange_n(&cpu->exit_req, 0, __ATOMIC_RELAXED) != 0;
+         if (kicked && m->big_lock_on) {
+             /* Give another CPU its turn. Whatever it does in between may touch
+@@ -2055,5 +2061,5 @@
+             if (!aurora_reported) {
+                 aurora_reported = 1;
+-                fprintf(stderr, "aurorajit: executed indexed-v5 split-wx\n");
++                fprintf(stderr, "aurorajit: executed poll-v6 split-wx\n");
+             }
+             if (inw && getenv("HENGE_AUTH_TRACE")) {

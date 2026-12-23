@@ -1,0 +1,118 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 240" width="1120" height="240">
+<style>text {font-family:monospace;fill:#142334;font-size:13px} g:hover rect{fill:#6dd5cc}</style>
+<rect width="100%" height="100%" fill="#faf9f5"/>
+<text x="20" y="25" style="font-size:18px">henge-straight / 768 SIGPROF samples</text>
+<text x="20" y="49">Host frame pointers where available. Translated code is shown as leaf PCs. Width = sample count.</text>
+<g><title>main | 546 (71.1%)</title><rect x="20.00" y="178" width="767.11" height="27" fill="#f7be72"/>
+<text x="24.00" y="196">main 71.1%</text>
+</g>
+<g><title>run | 459 (59.8%)</title><rect x="20.00" y="150" width="644.77" height="27" fill="#f9a05a"/>
+<text x="24.00" y="168">run 59.8%</text>
+</g>
+<g><title>run_loop | 191 (24.9%)</title><rect x="20.00" y="122" width="267.89" height="27" fill="#f5865f"/>
+<text x="24.00" y="140">run_loop 24.9%</text>
+</g>
+<g><title>hv_mmu_fetch | 26 (3.4%)</title><rect x="20.00" y="94" width="35.86" height="27" fill="#ee7557"/>
+<text x="24.00" y="112">hv_</text>
+</g>
+<g><title>hv_check_interrupts | 24 (3.1%)</title><rect x="56.56" y="94" width="33.05" height="27" fill="#ee7557"/>
+<text x="60.56" y="112">hv_</text>
+</g>
+<g><title>hv_irqtrace | 10 (1.3%)</title><rect x="56.56" y="66" width="13.36" height="27" fill="#f7be72"/>
+</g>
+<g><title>hv_cpu_process_requests | 15 (2.0%)</title><rect x="90.31" y="94" width="20.39" height="27" fill="#ee7557"/>
+</g>
+<g><title>hv_irq_line | 15 (2.0%)</title><rect x="111.41" y="94" width="20.39" height="27" fill="#ee7557"/>
+</g>
+<g><title>hv_irqtrace | 7 (0.9%)</title><rect x="132.50" y="94" width="9.14" height="27" fill="#ee7557"/>
+</g>
+<g><title>hv_exec_key | 5 (0.7%)</title><rect x="142.34" y="94" width="6.33" height="27" fill="#ee7557"/>
+</g>
+<g><title>unpark | 97 (12.6%)</title><rect x="288.59" y="122" width="135.71" height="27" fill="#f5865f"/>
+<text x="292.59" y="140">unpark 12.6%</text>
+</g>
+<g><title>hv_cpu_process_requests | 40 (5.2%)</title><rect x="288.59" y="94" width="55.55" height="27" fill="#ee7557"/>
+<text x="292.59" y="112">hv_cpu</text>
+</g>
+<g><title>__aarch64_swp4_relax | 82 (10.7%)</title><rect x="425.00" y="122" width="114.61" height="27" fill="#f5865f"/>
+<text x="429.00" y="140">__aarch64_swp</text>
+</g>
+<g><title>lookup | 47 (6.1%)</title><rect x="540.31" y="122" width="65.39" height="27" fill="#f5865f"/>
+<text x="544.31" y="140">lookup </text>
+</g>
+<g><title>hv_enter | 19 (2.5%)</title><rect x="606.41" y="122" width="26.02" height="27" fill="#f5865f"/>
+</g>
+<g><title>hv_check_interrupts | 8 (1.0%)</title><rect x="633.12" y="122" width="10.55" height="27" fill="#f5865f"/>
+</g>
+<g><title>block_flags | 6 (0.8%)</title><rect x="644.38" y="122" width="7.74" height="27" fill="#f5865f"/>
+</g>
+<g><title>hv_mmu_fetch | 4 (0.5%)</title><rect x="652.81" y="122" width="4.92" height="27" fill="#f5865f"/>
+</g>
+<g><title>hv_cpu_process_requests | 4 (0.5%)</title><rect x="658.44" y="122" width="4.92" height="27" fill="#f5865f"/>
+</g>
+<g><title>hv_fp_enter | 23 (3.0%)</title><rect x="665.47" y="150" width="31.64" height="27" fill="#f9a05a"/>
+<text x="669.47" y="168">hv_</text>
+</g>
+<g><title>hv_fp_leave | 21 (2.7%)</title><rect x="697.81" y="150" width="28.83" height="27" fill="#f9a05a"/>
+</g>
+<g><title>hv_run | 8 (1.0%)</title><rect x="727.34" y="150" width="10.55" height="27" fill="#f9a05a"/>
+</g>
+<g><title>hv_big_lock | 2 (0.3%)</title><rect x="727.34" y="122" width="2.11" height="27" fill="#f5865f"/>
+</g>
+<g><title>hv_big_unlock | 2 (0.3%)</title><rect x="730.16" y="122" width="2.11" height="27" fill="#f5865f"/>
+</g>
+<g><title>run_loop | 5 (0.7%)</title><rect x="738.59" y="150" width="6.33" height="27" fill="#f9a05a"/>
+</g>
+<g><title>park | 2 (0.3%)</title><rect x="745.62" y="150" width="2.11" height="27" fill="#f9a05a"/>
+</g>
+<g><title>hv_big_lock | 2 (0.3%)</title><rect x="748.44" y="150" width="2.11" height="27" fill="#f9a05a"/>
+</g>
+<g><title>hv_big_unlock | 2 (0.3%)</title><rect x="751.25" y="150" width="2.11" height="27" fill="#f9a05a"/>
+</g>
+<g><title>hv_enter | 42 (5.5%)</title><rect x="787.81" y="178" width="58.36" height="27" fill="#f7be72"/>
+<text x="791.81" y="196">hv_ent</text>
+</g>
+<g><title>hv_ijc_thunk | 34 (4.4%)</title><rect x="846.88" y="178" width="47.11" height="27" fill="#f7be72"/>
+<text x="850.88" y="196">hv_i</text>
+</g>
+<g><title>hv_ijc_resolve | 5 (0.7%)</title><rect x="846.88" y="150" width="6.33" height="27" fill="#f9a05a"/>
+</g>
+<g><title>ijc_resolve | 2 (0.3%)</title><rect x="853.91" y="150" width="2.11" height="27" fill="#f9a05a"/>
+</g>
+<g><title>JIT +0x1c f9428787 | 28 (3.6%)</title><rect x="894.69" y="178" width="38.67" height="27" fill="#f7be72"/>
+<text x="898.69" y="196">JIT</text>
+</g>
+<g><title>JIT +0x0 ca003400 | 23 (3.0%)</title><rect x="934.06" y="178" width="31.64" height="27" fill="#f7be72"/>
+<text x="938.06" y="196">JIT</text>
+</g>
+<g><title>hv_exit | 22 (2.9%)</title><rect x="966.41" y="178" width="30.24" height="27" fill="#f7be72"/>
+</g>
+<g><title>JIT +0xfff98 b5000067 | 20 (2.6%)</title><rect x="997.34" y="178" width="27.43" height="27" fill="#f7be72"/>
+</g>
+<g><title>JIT +0xfffd4 aa0703e0 | 13 (1.7%)</title><rect x="1025.47" y="178" width="17.58" height="27" fill="#f7be72"/>
+</g>
+<g><title>JIT +0xfffec f901f781 | 8 (1.0%)</title><rect x="1043.75" y="178" width="10.55" height="27" fill="#f7be72"/>
+</g>
+<g><title>JIT +0xfffe8 58000081 | 7 (0.9%)</title><rect x="1055.00" y="178" width="9.14" height="27" fill="#f7be72"/>
+</g>
+<g><title>Lrestore_host | 7 (0.9%)</title><rect x="1064.84" y="178" width="9.14" height="27" fill="#f7be72"/>
+</g>
+<g><title>hv_ijc_resolve | 5 (0.7%)</title><rect x="1074.69" y="178" width="6.33" height="27" fill="#f7be72"/>
+</g>
+<g><title>JIT +0xfff68 aa1e03ef | 4 (0.5%)</title><rect x="1081.72" y="178" width="4.92" height="27" fill="#f7be72"/>
+</g>
+<g><title>JIT +0xfffa4 f94008c7 | 2 (0.3%)</title><rect x="1087.34" y="178" width="2.11" height="27" fill="#f7be72"/>
+</g>
+<g><title>JIT +0xfff6c b943c386 | 2 (0.3%)</title><rect x="1090.16" y="178" width="2.11" height="27" fill="#f7be72"/>
+</g>
+<g><title>JIT +0xfffe4 f9008380 | 1 (0.1%)</title><rect x="1092.97" y="178" width="0.71" height="27" fill="#f7be72"/>
+</g>
+<g><title>JIT +0xfff90 f94000c7 | 1 (0.1%)</title><rect x="1094.38" y="178" width="0.71" height="27" fill="#f7be72"/>
+</g>
+<g><title>JIT +0x28 b57ffa0f | 1 (0.1%)</title><rect x="1095.78" y="178" width="0.71" height="27" fill="#f7be72"/>
+</g>
+<g><title>hv_run | 1 (0.1%)</title><rect x="1097.19" y="178" width="0.71" height="27" fill="#f7be72"/>
+</g>
+<g><title>JIT +0xfff74 f941f386 | 1 (0.1%)</title><rect x="1098.59" y="178" width="0.71" height="27" fill="#f7be72"/>
+</g>
+<text x="20" y="229">MEIZU 21 / AArch64 / standalone / straight / sampled separately from timing</text></svg>

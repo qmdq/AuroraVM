@@ -1,0 +1,10 @@
+{
+  "previous_frame_s": 99.06200000000536,
+  "ready_frame_s": 107.03100000000268,
+  "engine_sha256": "59920cc5936324ea3f40f653651f769e9ee1d6cc56c93f759049aac3821a3394",
+  "media_sha256": "52e108d9b86936aa681412e344125bed0767d9c8e2c4a348cf8ec164c532598d",
+  "frame_sha256": "516e2b9358ab7f48eddff71f9b81be02d6d3fc8c11f1f21e83b2235c5873e5d1",
+  "ram_mb": 2048,
+  "cores": 2,
+  "accel": "henge"
+}

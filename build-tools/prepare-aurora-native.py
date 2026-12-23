@@ -35,9 +35,6 @@ def apply(work, data):
 
 def verify_core(work, files, llvm, dest):
     """Compile the actual engine-side bridge, not a substitute QEMU binary."""
-    bridge = files["patches/0002-henge-accel.patch"]
-    apply(work, b"".join(c for c in re.split(rb"(?m)(?=^--- a/)", bridge)
-                        if c.startswith((b"--- a/accel/henge/", b"--- a/include/system/henge-"))))
     h = work / "accel/henge"
     e = h / "engine"
     sources = [*sorted((e / "core").glob("*.c")), e / "devices/gicv3.c",
@@ -47,7 +44,7 @@ def verify_core(work, files, llvm, dest):
     objects = []
     for src in sources:
         obj = work / (src.name + ".o")
-        flags = ["--target=aarch64-linux-android34", "-O2", "-fPIC", "-ffixed-x18",
+        flags = ["--target=aarch64-linux-android30", "-O2", "-fPIC", "-ffixed-x18",
                  "-D_GNU_SOURCE", "-D__BIONIC_NO_PAGE_SIZE_MACRO",
                  *["-I" + str(e/d) for d in ("core", "devices", "host", "compat")]]
         if src.suffix == ".c":
@@ -59,7 +56,11 @@ def verify_core(work, files, llvm, dest):
     archive = dest / "libaurora-engine-check.a"
     subprocess.run([llvm / ("llvm-ar" + suffix), "rcsD", archive, *objects], check=True)
     names = subprocess.check_output([llvm / ("llvm-nm" + suffix), "--defined-only", archive])
-    for symbol in (b"hv_engine_machine_new", b"hv_translate_emit", b"hv_run", b"hv_enter"):
+    symbols = [b"hv_engine_machine_new", b"hv_translate_emit", b"hv_run", b"hv_enter"]
+    if "patches/0010-aurorajit-vcpu-adpf.patch" in files:
+        symbols.extend((b"hv_engine_adpf_bind", b"hv_engine_adpf_unbind",
+                        b"hv_adpf_batch_begin", b"hv_adpf_batch_end"))
+    for symbol in symbols:
         if not re.search(rb"(?m) T " + symbol + rb"\s*$", names):
             raise RuntimeError("Missing engine symbol " + symbol.decode())
     return sha(archive.read_bytes())
@@ -79,7 +80,14 @@ def stage(variant, qemu=None, llvm=None):
     names = git(HENGE, "ls-tree", "-r", "--name-only", HENGE_PIN).decode().splitlines()
     files = {n: git(HENGE, "show", f"{HENGE_PIN}:{n}") for n in names
              if n in ("apply.sh", "build.sh", "LICENSE", "THIRD_PARTY_NOTICES.md") or n.startswith("patches/")}
+    if variant == "henge-android":
+        # Android link fix only. No translator, accelerator or ABI changes.
+        files["patches/0006-android-librt.patch"] = (OVERLAY / "0011-aurora-android-librt.patch").read_bytes().replace(b"\r\n", b"\n")
     if variant == "page8":
+        old_glob = b"patches/000[0-9]-*.patch"
+        if old_glob not in files["apply.sh"]:
+            raise RuntimeError("Unexpected upstream apply.sh patch glob")
+        files["apply.sh"] = files["apply.sh"].replace(old_glob, b"patches/00[0-9][0-9]-*.patch")
         for path in sorted(OVERLAY.glob("*.patch")):
             files["patches/" + path.name] = path.read_bytes().replace(b"\r\n", b"\n")
     if not {"apply.sh", "build.sh", "patches/0001-henge-engine.patch"} <= files.keys():
@@ -104,8 +112,12 @@ def stage(variant, qemu=None, llvm=None):
     # Validate core patches on an isolated extraction before any full build.
     with tempfile.TemporaryDirectory(dir=dest) as tmp:
         work = Path(tmp)
+        apply(work, files["patches/0001-henge-engine.patch"])
+        bridge = files["patches/0002-henge-accel.patch"]
+        apply(work, b"".join(c for c in re.split(rb"(?m)(?=^--- a/)", bridge)
+                            if c.startswith((b"--- a/accel/henge/", b"--- a/include/system/henge-"))))
         for name, data in sorted(files.items()):
-            if name == "patches/0001-henge-engine.patch" or name.startswith(("patches/0006-", "patches/0007-")):
+            if variant == "page8" and re.match(r"patches/(000[6-9]|0010|001[2-5])-", name):
                 apply(work, data)
         if llvm is not None:
             manifest["engine_side_static_check_sha256"] = verify_core(work, files, llvm.resolve(strict=True), dest)
@@ -115,7 +127,7 @@ def stage(variant, qemu=None, llvm=None):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("variant", choices=("henge", "page8"))
+    p.add_argument("variant", choices=("henge", "henge-android", "page8"))
     p.add_argument("--qemu", type=Path, help="Path to clean pinned QEMU source including submodules")
     p.add_argument("--check-ndk-bin", type=Path, help="Compile engine-side archive with local LLVM bin directory")
     a = p.parse_args()

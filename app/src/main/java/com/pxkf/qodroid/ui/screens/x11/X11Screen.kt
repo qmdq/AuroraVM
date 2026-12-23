@@ -686,7 +686,9 @@ fun X11Screen(
                         },
                     factory = { ctx ->
                         SurfaceView(ctx).apply {
-                            val r = X11SurfaceRenderer(                                holder = holder,
+                            val r = X11SurfaceRenderer(
+                                context = ctx,
+                                holder = holder,
                                 frameBufferSize = { viewModel.framebuffer.size },
                                 withFrame = { block -> viewModel.withFrame(block) },
                                 debugRfbStats = { viewModel.debugSnapshotAndReset() },
@@ -696,7 +698,7 @@ fun X11Screen(
                             holder.addCallback(object : SurfaceHolder.Callback {
                                 override fun surfaceCreated(h: SurfaceHolder) { r.onSurfaceCreated() }
                                 override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, hh: Int) { r.onSurfaceChanged() }
-                                override fun surfaceDestroyed(h: SurfaceHolder) {}
+                                override fun surfaceDestroyed(h: SurfaceHolder) { r.onSurfaceDestroyed() }
                             })
                             // holder.setFixedSize (below, via the renderer) makes
                             // SurfaceHolder.Callback.surfaceChanged report the BUFFER
@@ -727,6 +729,7 @@ fun X11Screen(
                     },
                     update = {
                         renderer?.fpsLimit = if (lowPowerMode) minOf(s.fpsLimit, 30) else s.fpsLimit
+                        renderer?.lowPowerMode = lowPowerMode
                         renderer?.updateGeometry(fb.w, fb.h, geometry)
                     },
                     onRelease = {

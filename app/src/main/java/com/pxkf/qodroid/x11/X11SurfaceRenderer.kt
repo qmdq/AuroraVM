@@ -4,6 +4,7 @@
  */
 package com.pxkf.qodroid.x11
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
@@ -44,6 +45,7 @@ data class RfbDebugSnapshot(
  * plain function references below.
  */
 class X11SurfaceRenderer(
+    context: Context,
     private val holder: SurfaceHolder,
     // Non-draining peek at the current framebuffer array's length. Checked
     // BEFORE calling [withFrame] so a frame whose Bitmap hasn't been resized
@@ -65,6 +67,8 @@ class X11SurfaceRenderer(
     private val thread = HandlerThread("X11Render").apply { start() }
     private val handler = Handler(thread.looper)
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val appContext = context.applicationContext
+    private var performanceHints: RenderPerformanceHints? = null
 
     @Volatile private var choreographer: Choreographer? = null
     private val framePending = AtomicBoolean(false)
@@ -73,6 +77,8 @@ class X11SurfaceRenderer(
      *  less CPU/heat from decode+draw, useful when QEMU TCG is competing for
      *  the same cores. Set from the X11 settings. */
     @Volatile var fpsLimit: Int = 30
+    @Volatile var lowPowerMode: Boolean = false
+    @Volatile private var surfaceActive = false
     // Render-thread-confined; read by requestFrame (other threads) so volatile.
     @Volatile private var lastFrameNanos = 0L
 
@@ -170,6 +176,7 @@ class X11SurfaceRenderer(
      *  and force a full redraw (buffer contents are undefined). */
     fun onSurfaceCreated() {
         if (released) return
+        surfaceActive = true
         handler.post { surfaceMode = null; forceFullRedraw = true }
         requestFrame()
     }
@@ -181,17 +188,30 @@ class X11SurfaceRenderer(
         requestFrame()
     }
 
+    fun onSurfaceDestroyed() {
+        surfaceActive = false
+        handler.post { performanceHints?.close() }
+    }
+
     /** Stops the render thread. Does not recycle the Bitmap; a frame may still
      *  be mid-flight when this is called; let GC reclaim it once the thread
      *  (its only other reader) has actually quit. */
     fun release() {
+        if (released) return
         released = true
+        surfaceActive = false
         handler.removeCallbacksAndMessages(null)
+        // Session methods are render-thread confined, including shutdown.
+        handler.post { performanceHints?.close(); performanceHints = null }
         thread.quitSafely()
     }
 
     private fun doFrame() {
+        if (!surfaceActive || released) return
         val bmp = bitmap ?: return
+        val hints = performanceHints ?: RenderPerformanceHints.create(appContext).also { performanceHints = it }
+        val target = 1_000_000_000L / fpsLimit.coerceIn(1, 120)
+        val frameStart = hints.begin(target, lowPowerMode)
         val bw = bmp.width
         val bh = bmp.height
         var dirty: Rect? = null
@@ -222,22 +242,23 @@ class X11SurfaceRenderer(
         val fullRedraw = forceFullRedraw
         if (dirty == null && !fullRedraw) return
         forceFullRedraw = false
-        present(bmp, dirty, fullRedraw)
+        val presented = present(bmp, dirty, fullRedraw)
         lastFrameNanos = System.nanoTime()
+        if (presented) hints.end(frameStart)
     }
 
-    private fun present(bmp: Bitmap, bitmapDirty: Rect?, fullRedraw: Boolean) {
+    private fun present(bmp: Bitmap, bitmapDirty: Rect?, fullRedraw: Boolean): Boolean {
         val g = geom
         val letterbox = Rect(g.bufDstX, g.bufDstY, g.bufDstX + g.bufDstW, g.bufDstY + g.bufDstH)
         val mode = surfaceMode ?: (
             if (presentHw() && !hwUnusable && bmp.byteCount < HW_MAX_BITMAP_BYTES) PresentMode.HW else PresentMode.SW
         ).also { surfaceMode = it }
-        when (mode) {
+        return when (mode) {
             PresentMode.HW -> presentHardware(bmp, letterbox)
             PresentMode.SW -> presentSoftware(bmp, letterbox, bitmapDirty, fullRedraw)
             // hw drawing threw on this Surface: nothing more can be posted to
             // it; keep the bitmap and redraw it all on the next Surface.
-            PresentMode.SKIP -> forceFullRedraw = true
+            PresentMode.SKIP -> { forceFullRedraw = true; false }
         }
     }
 
@@ -248,7 +269,7 @@ class X11SurfaceRenderer(
      *  error) skips this frame only. A RuntimeException from drawing/posting
      *  (e.g. a bitmap too large for a hardware canvas) is caught here so it
      *  never escapes doFrame, and marks hw unusable for the session. */
-    private fun presentHardware(bmp: Bitmap, letterbox: Rect) {
+    private fun presentHardware(bmp: Bitmap, letterbox: Rect): Boolean {
         val debugT0 = if (BuildConfig.DEBUG) System.nanoTime() else 0L
         val canvas = try {
             holder.lockHardwareCanvas()
@@ -257,7 +278,7 @@ class X11SurfaceRenderer(
         }
         if (canvas == null) {
             forceFullRedraw = true
-            return
+            return false
         }
         try {
             try {
@@ -271,16 +292,17 @@ class X11SurfaceRenderer(
             surfaceMode = PresentMode.SKIP
             forceFullRedraw = true
             Log.w("X11Stats", "hw present failed; skipping frames on this surface, sw from the next one", e)
-            return
+            return false
         }
         if (BuildConfig.DEBUG) {
             debugPresents++
             debugDrawNanos += System.nanoTime() - debugT0
             maybeLogDebugStats(usedHw = true)
         }
+        return true
     }
 
-    private fun presentSoftware(bmp: Bitmap, letterbox: Rect, bitmapDirty: Rect?, fullRedraw: Boolean) {
+    private fun presentSoftware(bmp: Bitmap, letterbox: Rect, bitmapDirty: Rect?, fullRedraw: Boolean): Boolean {
         val g = geom
         val unclamped = g.bufDstW == bmp.width && g.bufDstH == bmp.height
         val requestDirty = when {
@@ -301,7 +323,7 @@ class X11SurfaceRenderer(
             // Damage was already drained and copied into the bitmap; redraw
             // all of it on the next successful present instead of losing it.
             forceFullRedraw = true
-            return
+            return false
         }
         try {
             // lockCanvas(dirty) clips the canvas to what it actually agreed to
@@ -332,6 +354,7 @@ class X11SurfaceRenderer(
             debugDrawNanos += System.nanoTime() - debugT0
             maybeLogDebugStats(usedHw = false)
         }
+        return true
     }
 
     /** Debug-only: logs one X11Stats line at most once per second, combining
