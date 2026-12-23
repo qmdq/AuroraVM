@@ -34,6 +34,7 @@ import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.pxkf.qodroid.R
 import com.pxkf.qodroid.engine.EngineSelection
+import com.pxkf.qodroid.engine.RuntimeAccelerator
 import com.pxkf.qodroid.engine.VmState
 import com.pxkf.qodroid.util.Bottleneck
 import com.pxkf.qodroid.ui.components.AdaptiveContainer
@@ -139,6 +140,18 @@ fun StatusScreen(
                     value = backendLabel(ui.engineSelection, ui.backendId),
                     mono = true,
                 )
+                if (ui.backendId == "qemu") {
+                    PodroidListRow(
+                        label = stringResource(R.string.runtime_accelerator),
+                        value = when (ui.runtimeAccelerator) {
+                            RuntimeAccelerator.HENGE -> "Henge (vCPU)"
+                            RuntimeAccelerator.TCG -> "TCG (vCPU)"
+                            RuntimeAccelerator.MIXED -> stringResource(R.string.runtime_accelerator_mixed)
+                            RuntimeAccelerator.UNKNOWN -> stringResource(R.string.runtime_accelerator_unknown)
+                        },
+                        mono = true,
+                    )
+                }
                 PodroidListRow(
                     label = stringResource(R.string.phone_ip),
                     value = ui.phoneIp,
@@ -369,7 +382,7 @@ private fun formatSwapRate(kbPerSec: Long): String =
 
 @Composable
 private fun backendLabel(selection: EngineSelection, activeId: String): String {
-    val activeLabel = if (activeId == "avf") stringResource(R.string.avf_kvm) else stringResource(R.string.qemu_tcg)
+    val activeLabel = if (activeId == "avf") stringResource(R.string.avf_kvm) else "QEMU"
     return when (selection) {
         EngineSelection.AUTO -> "${stringResource(R.string.auto)} ($activeId)"
         // Forced AVF but the actual pick fell back to QEMU (device can't run

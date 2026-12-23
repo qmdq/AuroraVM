@@ -7,6 +7,8 @@ import com.pxkf.qodroid.data.repository.PortForwardRepository
 import com.pxkf.qodroid.data.repository.SettingsRepository
 import com.pxkf.qodroid.engine.EngineHolder
 import com.pxkf.qodroid.engine.EngineSelection
+import com.pxkf.qodroid.engine.RuntimeAccelerator
+import com.pxkf.qodroid.engine.RuntimeAcceleratorProbe
 import com.pxkf.qodroid.engine.VmState
 import com.pxkf.qodroid.util.Bottleneck
 import com.pxkf.qodroid.util.CpuTemperatureReader
@@ -36,6 +38,7 @@ data class StatusUiState(
     val vmState: VmState = VmState.Idle,
     val backendId: String = "qemu",
     val engineSelection: EngineSelection = EngineSelection.AUTO,
+    val runtimeAccelerator: RuntimeAccelerator = RuntimeAccelerator.UNKNOWN,
     val uptimeLabel: String? = null,
     val phoneIp: String = "—",
     /** Every reachable IPv4 address, so a peer on a tether or second network is not left guessing. */
@@ -89,6 +92,7 @@ class StatusViewModel @Inject constructor(
     private val _vmLoadUnavailable = MutableStateFlow<String?>(null)
     private val _diagnostics = MutableStateFlow<DiagnosticsSample?>(null)
     private val _cpuTempC = MutableStateFlow<Float?>(null)
+    private val _runtimeAccelerator = MutableStateFlow(RuntimeAccelerator.UNKNOWN)
     private val loadSampler = VmLoadSampler()
     private val perfSampler = PerformanceDiagnostics()
     /** Latest VM CPU share of its own vCPU budget, fed into the diagnostics sampler. */
@@ -123,8 +127,9 @@ class StatusViewModel @Inject constructor(
         combine(
             _diagnostics,
             _cpuTempC,
-        ) { diag, temp ->
-            arrayOf(diag, temp)
+            _runtimeAccelerator,
+        ) { diag, temp, accelerator ->
+            arrayOf(diag, temp, accelerator)
         },
         engine.backendIdFlow,
     ) { a, b, c, d, backendId ->
@@ -140,6 +145,9 @@ class StatusViewModel @Inject constructor(
             vmState = vmState,
             backendId = backendId,
             engineSelection = b[1] as EngineSelection,
+            runtimeAccelerator = if (backendId == "qemu" &&
+                (vmState is VmState.Running || vmState is VmState.Starting))
+                d[2] as RuntimeAccelerator else RuntimeAccelerator.UNKNOWN,
             uptimeLabel = uptimeLabel(vmState, tick),
             phoneIp = phoneIp,
             phoneAddresses = phoneAddresses,
@@ -173,6 +181,7 @@ class StatusViewModel @Inject constructor(
                 withContext(Dispatchers.IO) {
                     refreshMetrics()
                     readCpuTemperature()
+                    _runtimeAccelerator.value = RuntimeAcceleratorProbe.read(engine.emulatorPid())
                     sampleVmLoad()
                     sampleDiagnostics()
                 }

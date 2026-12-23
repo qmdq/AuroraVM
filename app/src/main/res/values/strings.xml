@@ -4,7 +4,7 @@
   Copyright (C) 2024-2026 Qodroid contributors
 -->
 <resources>
-    <string name="app_name">Qodroid</string>
+    <string name="app_name">AuroraVM</string>
 
     <!-- VM Status -->
     <string name="vm_status">VM Status</string>
@@ -1021,4 +1021,7 @@
     <string name="x11_extra_keys_off">Off</string>
     <string name="clear_qemu_log_on_boot">Clear QEMU log on start</string>
     <string name="clear_qemu_log_on_boot_desc">Deletes console.log each time the VM starts. Turn off to keep the console output of previous boots.</string>
+    <string name="runtime_accelerator">Observed accelerator</string>
+    <string name="runtime_accelerator_mixed">Mixed vCPU threads</string>
+    <string name="runtime_accelerator_unknown">Not verified</string>
 </resources>

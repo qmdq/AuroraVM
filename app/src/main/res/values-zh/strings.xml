@@ -4,7 +4,7 @@
   Copyright (C) 2024-2026 Qodroid contributors
 -->
 <resources>
-    <string name="app_name">Qodroid</string>
+    <string name="app_name">AuroraVM</string>
 
     <!-- VM Status -->
     <string name="vm_status">虚拟机状态</string>
@@ -1009,4 +1009,7 @@
     <string name="x11_extra_keys_off">关闭</string>
     <string name="clear_qemu_log_on_boot">每次启动清空 QEMU 日志</string>
     <string name="clear_qemu_log_on_boot_desc">启动虚拟机时删除 console.log。关闭可保留之前启动的控制台输出。</string>
+    <string name="runtime_accelerator">实测加速引擎</string>
+    <string name="runtime_accelerator_mixed">检测到混合 vCPU 线程</string>
+    <string name="runtime_accelerator_unknown">未验证 / 不可读取</string>
 </resources>
