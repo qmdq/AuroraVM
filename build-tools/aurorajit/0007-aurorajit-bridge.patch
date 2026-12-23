@@ -1,0 +1,70 @@
+--- a/accel/henge/engine/core/dispatch.c
++++ b/accel/henge/engine/core/dispatch.c
+@@ -350,5 +350,5 @@
+    position dependent. */
+ #define AOT_MAGIC 0x48454e414f544331ull /* "HENAOTC1" */
+-#define AOT_VER   0x41550002u /* AuroraJIT page8: incompatible TLB tag ABI */
++#define AOT_VER   0x41550003u /* AuroraJIT page8: incompatible TLB tag ABI */
+ 
+ typedef struct AotRec {
+@@ -1973,4 +1973,11 @@
+             }
+             hv_enter(cpu, b->code);
++            /* One execution receipt per vCPU thread, only after translated
++               code actually returns. Never infer activation from argv. */
++            static _Thread_local int aurora_reported;
++            if (!aurora_reported) {
++                aurora_reported = 1;
++                fprintf(stderr, "aurorajit: executed page8-v3 split-wx\n");
++            }
+             if (inw && getenv("HENGE_AUTH_TRACE")) {
+                 static int n;
+--- a/accel/henge/engine/core/translate.c
++++ b/accel/henge/engine/core/translate.c
+@@ -1262,7 +1262,8 @@
+                                    (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
+     put_ool(e, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
+-                     /* The exact recheck for a page's last HV_TLB_ADJ bytes costs 6 words in every access's slow path; without it
+-                        (HV_RECHECK=0, the default) such an access takes the refill, which sends it to the helper. */
+-                     .recheck = hv_knob[HV_K_RECHECK] && !host_align && op.bytes <= HV_TLB_ADJ + 1, .addr = (uint8_t)addr,
++                     /* For width == bias+1 the exact recheck subtracts zero.
++                        It repeats the failed fast check, so go directly to refill.
++                        Smaller loads still need the page-end repair. */
++                     .recheck = hv_knob[HV_K_RECHECK] && !host_align && op.bytes < HV_TLB_ADJ + 1, .addr = (uint8_t)addr,
+                      .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
+                      .tag_off = tlb + (op.store ? 8 : 0), .retry = retry, .rflags = rflags});
+--- a/accel/henge/engine/host/jit_region_linux.c
++++ b/accel/henge/engine/host/jit_region_linux.c
+@@ -17,17 +17,4 @@
+ #define MAP_ANONYMOUS MAP_ANON
+ #endif
+-
+-static int open_rwx(HvJitRegion *region, size_t bytes) {
+-    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE | PROT_EXEC,
+-                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+-    if (p == MAP_FAILED) return -1;
+-    region->base = p;
+-    region->rw_diff = 0; /* 同一份映射：写和跑是同一个地址 */
+-    region->capacity = bytes / sizeof(uint32_t);
+-    region->used = 0;
+-    region->limit = 0;
+-    region->owned = 1;
+-    return 0;
+-}
+ 
+ static int open_split_memfd(HvJitRegion *region, size_t bytes) {
+@@ -52,6 +39,5 @@
+     if (bytes < 4096) bytes = 4096;
+     bytes = (bytes + 4095) & ~(size_t)4095;
+-    if (getenv("HV_JIT_SPLIT")) return open_split_memfd(region, bytes);
+-    if (open_rwx(region, bytes) == 0) return 0;
++    /* Android production bridge: fail closed if aliases are unavailable. */
+     return open_split_memfd(region, bytes);
+ }
+@@ -59,5 +45,5 @@
+ int hv_jit_region_attach(HvJitRegion *region, void *rx, void *rw, size_t bytes) {
+     memset(region, 0, sizeof *region);
+-    if (!rx || !rw || bytes < 4096) return -1;
++    if (!rx || !rw || rx == rw || bytes < 4096) return -1;
+     region->base = rx;
+     region->rw_diff = (intptr_t)((uint8_t *)rw - (uint8_t *)rx);

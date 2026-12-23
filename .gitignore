@@ -5,6 +5,7 @@
 /terminal-view/build/
 *.apk
 *.aab
+__pycache__/
 
 # Gradle
 .gradle/
