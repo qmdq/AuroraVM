@@ -56,6 +56,7 @@ data class StatusUiState(
     val vmRamMb: Int = 512,
     val vmCpus: Int = 2,
     val storageSizeGb: Int = 8,
+    val windowsImageName: String? = null,
     val bandwidthMbps: Int = 0,
     val loadBalanceEnabled: Boolean = false,
     val portForwardCount: Int = 0,
@@ -146,8 +147,11 @@ class StatusViewModel @Inject constructor(
             _cpuTempC,
             _runtimeAccelerator,
             settingsRepository.hengeStatsInterval,
-        ) { diag, temp, accelerator, statsInterval ->
-            arrayOf(diag, temp, accelerator, statsInterval)
+            combine(settingsRepository.vmMode, settingsRepository.customImagePath) { mode, path ->
+                if (mode == com.pxkf.qodroid.engine.VmMode.WINDOWS) File(path.trim()).name else null
+            },
+        ) { diag, temp, accelerator, statsInterval, image ->
+            arrayOf(diag, temp, accelerator, statsInterval, image)
         },
         engine.backendIdFlow,
     ) { a, b, c, d, backendId ->
@@ -172,6 +176,7 @@ class StatusViewModel @Inject constructor(
             vmRamMb = a[1] as Int,
             vmCpus = a[2] as Int,
             storageSizeGb = a[3] as Int,
+            windowsImageName = d[4] as String?,
             bandwidthMbps = a[4] as Int,
             loadBalanceEnabled = b[0] as Boolean,
             portForwardCount = (b[2] as List<*>).size,

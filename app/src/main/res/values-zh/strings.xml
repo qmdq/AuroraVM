@@ -262,6 +262,12 @@
     <string name="status_perf_thermal">SoC 温度偏高，可能已触发降频。建议让手机散热，或预期持续性能下降。</string>
 
     <!-- Aurora 引擎计数器：解析 HengE 的 stats 输出。 -->
+    <string name="stats_overview">概览</string>
+    <string name="stats_engine">引擎</string>
+    <string name="stats_jit">代码翻译</string>
+    <string name="stats_mmu">访存与分支</string>
+    <string name="stats_events">事件与空闲</string>
+    <string name="stats_cpu">各核指令率</string>
     <string name="status_engine_section">引擎性能计数器</string>
     <string name="status_engine_disabled">引擎计数器未开启</string>
     <string name="status_engine_disabled_hint">开启后，引擎会报告自身的 JIT、MMU 和中断活动。修改采样间隔需重启虚拟机后生效。</string>

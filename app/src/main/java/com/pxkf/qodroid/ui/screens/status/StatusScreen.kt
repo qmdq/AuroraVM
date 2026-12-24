@@ -15,7 +15,15 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.PrimaryTabRow
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.unit.dp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -88,373 +96,404 @@ fun StatusScreen(
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = PodroidTokens.Spacing.XL, vertical = PodroidTokens.Spacing.LG),
-                verticalArrangement = Arrangement.spacedBy(PodroidTokens.Spacing.MD),
-            ) {
-                PodroidSectionHeader(
-                    stringResource(R.string.status_phone_section),
-                    topPadding = PodroidTokens.Spacing.XS,
-                )
-                StatusMetricBar(
-                    label = stringResource(R.string.ram_label),
-                    detail = "${HostMetrics.formatMb(phoneRamUsedMb)} / ${HostMetrics.formatMb(metrics.phoneTotalRamMb)}",
-                    progress = HostMetrics.percent(phoneRamUsedMb, metrics.phoneTotalRamMb),
-                )
-                StatusMetricBar(
-                    label = stringResource(R.string.storage),
-                    detail = "${HostMetrics.formatGb(phoneStorageUsedGb)} / ${HostMetrics.formatGb(metrics.phoneStorageTotalGb)}",
-                    progress = HostMetrics.percent(phoneStorageUsedGb, metrics.phoneStorageTotalGb),
-                )
-                PodroidListRow(
-                    label = stringResource(R.string.cpu_cores),
-                    value = "${metrics.phoneCpuCores}",
-                )
-                // /proc/loadavg is SELinux-blocked for third-party apps on modern
-                // Android, so this is usually absent; hide the row rather than
-                // show a permanent placeholder.
-                if (metrics.loadAvg1 != null) {
-                    PodroidListRow(
-                        label = stringResource(R.string.status_load_average),
-                        value = String.format(
-                            "%.2f · %.2f · %.2f",
-                            metrics.loadAvg1,
-                            metrics.loadAvg5,
-                            metrics.loadAvg15,
-                        ),
-                        mono = true,
-                    )
-                }
-
-                PodroidSectionHeader(stringResource(R.string.status_vm_section))
-                PodroidListRow(
-                    label = stringResource(R.string.vm_status),
-                    rightSlot = {
-                        AnimatedContent(
-                            targetState = vmStatusLabel(ui.vmState, ui.uptimeLabel),
-                            label = "status_vm_status",
-                        ) { text ->
-                            Text(
-                                text = text,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = vmStatusColor(ui.vmState),
-                                textAlign = TextAlign.End,
+            var page by rememberSaveable { mutableIntStateOf(0) }
+            val scrolls = listOf(rememberScrollState(), rememberScrollState(), rememberScrollState())
+            Column(Modifier.fillMaxSize()) {
+                PrimaryTabRow(selectedTabIndex = page) {
+                    listOf(R.string.stats_overview, R.string.stats_engine, R.string.status_phone_section)
+                        .forEachIndexed { index, title ->
+                            Tab(
+                                selected = index == page,
+                                onClick = { page = index },
+                                selectedContentColor = MaterialTheme.colorScheme.onSurface,
+                                unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                text = { Text(stringResource(title)) },
                             )
                         }
-                    },
-                )
-                PodroidListRow(
-                    label = stringResource(R.string.backend),
-                    value = backendLabel(ui.engineSelection, ui.backendId),
-                    mono = true,
-                )
-                if (ui.backendId == "qemu") {
-                    PodroidListRow(
-                        label = stringResource(R.string.runtime_accelerator),
-                        value = when (ui.runtimeAccelerator) {
-                            RuntimeAccelerator.HENGE -> "Henge (vCPU)"
-                            RuntimeAccelerator.TCG -> "TCG (vCPU)"
-                            RuntimeAccelerator.MIXED -> stringResource(R.string.runtime_accelerator_mixed)
-                            RuntimeAccelerator.UNKNOWN -> stringResource(R.string.runtime_accelerator_unknown)
-                        },
-                        mono = true,
-                    )
                 }
-                PodroidListRow(
-                    label = stringResource(R.string.phone_ip),
-                    value = ui.phoneIp,
-                    mono = true,
-                )
-                // A phone can hold several addresses at once (mobile data plus a WiFi or
-                // USB tether). Forwards listen on all of them, so listing the rest saves
-                // the user guessing which one a given PC can actually reach.
-                ui.phoneAddresses
-                    .filter { it.address != ui.phoneIp }
-                    .forEach { extra ->
-                        PodroidListRow(
-                            label = stringResource(R.string.phone_ip_also, extra.iface),
-                            value = extra.address,
-                            mono = true,
-                        )
-                    }
-
-                StatusMetricBar(
-                    label = stringResource(R.string.status_vm_ram_allocated),
-                    detail = HostMetrics.formatMb(ui.vmRamMb.toLong()),
-                    progress = if (metrics.emulatorRssMb != null && ui.vmRamMb > 0) {
-                        HostMetrics.percent(metrics.emulatorRssMb, ui.vmRamMb.toLong())
-                    } else null,
-                    sublabel = metrics.emulatorRssMb?.let {
-                        stringResource(R.string.status_emulator_rss, HostMetrics.formatMb(it))
-                    },
-                )
-                PodroidListRow(
-                    label = stringResource(R.string.cpu_cores),
-                    value = "${ui.vmCpus}",
-                )
-                StatusMetricBar(
-                    label = stringResource(R.string.status_vm_disk),
-                    detail = "${HostMetrics.formatGb(metrics.vmDiskImageBytes)} / ${ui.storageSizeGb} GB",
-                    progress = HostMetrics.percent(
-                        metrics.vmDiskImageBytes,
-                        ui.storageSizeGb.toLong() * 1024L * 1024L * 1024L,
-                    ),
-                )
-                PodroidListRow(
-                    label = stringResource(R.string.bandwidth_limit),
-                    value = if (ui.bandwidthMbps <= 0) {
-                        stringResource(R.string.bandwidth_unlimited)
-                    } else {
-                        "${ui.bandwidthMbps} Mbps"
-                    },
-                )
-                PodroidListRow(
-                    label = stringResource(R.string.load_balance),
-                    value = if (ui.loadBalanceEnabled) {
-                        stringResource(R.string.on)
-                    } else {
-                        stringResource(R.string.off)
-                    },
-                )
-                PodroidListRow(
-                    label = stringResource(R.string.port_forwards),
-                    value = "${ui.portForwardCount}",
-                )
-
-                PodroidSectionHeader(
-                    stringResource(R.string.status_vm_load_graph_title),
-                    markerShape = CircleShape,
-                    topPadding = PodroidTokens.Spacing.SM,
-                    bottomPadding = PodroidTokens.Spacing.XS,
-                )
-                VmLoadGraph(
-                    samples = ui.vmLoadHistory,
-                    currentPercent = ui.vmLoadPercent,
-                    unavailableReason = when {
-                        ui.vmState !is VmState.Running -> stringResource(R.string.status_vm_load_stopped)
-                        ui.vmLoadGraphUnavailable == "avf" -> stringResource(R.string.status_vm_load_avf_only)
-                        else -> null
-                    },
-                    modifier = Modifier.padding(bottom = PodroidTokens.Spacing.SM),
-                )
-
-                // Performance diagnostics sit directly under the VM CPU load
-                // graph so the two can be read together: the graph shows the
-                // guest's own load, this section shows the HOST side (shared
-                // CPU, swap pressure, temperature) that explains it.
-                PodroidSectionHeader(stringResource(R.string.status_perf_section))
-                // Hidden until the first delta lands. On a locked-down device
-                // /proc/stat and /proc/vmstat are EACCES, but /proc/meminfo and
-                // the thermal zones still work, so the section shows whatever
-                // subset survived rather than nothing at all.
-                val hostCpu = ui.hostCpuPercent
-                // Any surviving signal is enough to show the section; on a
-                // locked-down device that is memory + temperature only.
-                if (ui.diagnosticsReady) {
-                    val verdict = perfVerdict(ui.bottleneck)
-                    Text(
-                        text = stringResource(verdict.first),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = verdict.second,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    if (hostCpu != null) {
-                        StatusMetricBar(
-                            label = stringResource(R.string.status_perf_host_cpu),
-                            detail = "${hostCpu.roundToInt()}%",
-                            progress = hostCpu / 100f,
-                        )
-                    }
-                    // Without /proc/vmstat we only have the NET movement of the
-                    // swap level, so say it is an estimate instead of implying a
-                    // precise in/out split we cannot measure.
-                    val swapIn = ui.swapInKbPerSec
-                    val pagingValue = if (swapIn != null) {
-                        stringResource(
-                            R.string.status_perf_swap_rate_value,
-                            formatSwapRate(swapIn),
-                            formatSwapRate(ui.swapOutKbPerSec ?: 0L),
-                        )
-                    } else {
-                        stringResource(
-                            R.string.status_perf_swap_rate_net,
-                            formatSwapRate(ui.swapNetKbPerSec),
-                        )
-                    }
-                    PodroidListRow(
-                        label = stringResource(R.string.status_perf_swap_rate),
-                        value = pagingValue,
-                        mono = true,
-                    )
-                    if (ui.swapTotalMb > 0) {
-                        PodroidListRow(
-                            label = stringResource(R.string.status_perf_swap_usage),
-                            value = "${HostMetrics.formatMb(ui.swapUsedMb)} / ${HostMetrics.formatMb(ui.swapTotalMb)}",
-                            mono = true,
-                        )
-                    }
-                    ui.cpuTempC?.let { temp ->
-                        PodroidListRow(
-                            label = stringResource(R.string.status_perf_temperature),
-                            value = "${temp.roundToInt()} °C",
-                            mono = true,
-                        )
-                    }
-                }
-
-                // Aurora engine counters. The engine only emits this block when
-                // the interval is non-zero, so an idle section explains the
-                // switch instead of showing a wall of zero-valued rows.
-                PodroidSectionHeader(stringResource(R.string.status_engine_section))
-                val interval = ui.hengeStatsInterval
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(PodroidTokens.Spacing.XS),
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(scrolls[page])
+                        .padding(horizontal = PodroidTokens.Spacing.XL, vertical = PodroidTokens.Spacing.LG),
+                    verticalArrangement = Arrangement.spacedBy(PodroidTokens.Spacing.MD),
                 ) {
-                    for (seconds in listOf(0, 1, 2, 5)) {
-                        FilterChip(
-                            selected = interval == seconds,
-                            onClick = {
-                                viewModel.clearExportError()
-                                viewModel.setHengeStatsInterval(seconds)
-                            },
-                            label = { Text(engineIntervalLabel(seconds)) },
-                            colors = PodroidChipColors(),
-                        )
-                    }
-                }
-                if (interval == 0) {
-                    Text(
-                        text = stringResource(R.string.status_engine_disabled),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Text(
-                        text = stringResource(R.string.status_engine_disabled_hint),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                } else {
-                    if (hengeStats == null) {
-                        Text(
-                            text = stringResource(R.string.status_engine_restart_hint),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    hengeStats?.let { s ->
-                        val latestUptime = statsHistory.lastOrNull()?.uptimeSec ?: 0.0
-                        val window = statsHistory.filter { it.uptimeSec >= latestUptime - 60.0 }
-                        EngineStatsGraph(
-                            samples = window.mapNotNull { it.guestMips },
-                            currentValue = s.guestMips,
-                            valueLabel = stringResource(R.string.status_engine_guest_mips),
-                            modifier = Modifier.padding(bottom = PodroidTokens.Spacing.SM),
-                        )
-                        PodroidListRow(
-                            label = stringResource(R.string.status_engine_guest_mips),
-                            value = s.guestMips?.let {
-                                stringResource(
-                                    R.string.status_engine_guest_mips_value,
-                                    String.format(Locale.US, "%.1f", it),
-                                )
-                            } ?: stringResource(R.string.status_engine_unavailable),
-                            mono = true,
-                        )
-                        PodroidListRow(
-                            label = stringResource(R.string.status_engine_blocks),
-                            value = formatRate(s.blocksPerSec) + " /s",
-                            mono = true,
-                        )
-                        PodroidListRow(
-                            label = stringResource(R.string.status_engine_translate),
-                            value = formatRate(s.translatedPerSec) + " /s · " +
-                                String.format(Locale.US, "%.1f%%", s.translateTimePercent),
-                            mono = true,
-                        )
-                        PodroidListRow(
-                            label = stringResource(R.string.status_engine_translate_latency),
-                            value = s.translateMicros?.let { String.format(Locale.US, "%.1f µs", it) }
-                                ?: stringResource(R.string.status_engine_unavailable),
-                            mono = true,
-                        )
-                        PodroidListRow(
-                            label = stringResource(R.string.status_engine_cache),
-                            value = "${s.blocksHeld} · " +
-                                String.format(Locale.US, "%.1f MB", s.jitMb),
-                            mono = true,
-                        )
-                        PodroidListRow(
-                            label = stringResource(R.string.status_engine_slow_mem),
-                            value = formatRate(s.slowMemPerSec) + " /s",
-                            mono = true,
-                        )
-                        PodroidListRow(
-                            label = stringResource(R.string.status_engine_sysreg),
-                            value = formatRate(s.sysregPerSec) + " /s",
-                            mono = true,
-                        )
-                        PodroidListRow(
-                            label = stringResource(R.string.status_engine_irq),
-                            value = formatRate(s.interruptsPerSec) + " / " +
-                                formatRate(s.exceptionsPerSec) + " /s",
-                            mono = true,
-                        )
-                        PodroidListRow(
-                            label = stringResource(R.string.status_engine_tlb),
-                            value = formatRate(s.tlbFlushPerSec) + " /s · " +
-                                (s.refillWalksPerSec?.let { formatRate(it) + " walks/s" }
-                                    ?: stringResource(R.string.status_engine_unavailable)),
-                            mono = true,
-                        )
-                        PodroidListRow(
-                            label = stringResource(R.string.status_engine_ijc),
-                            value = formatRate(s.ijcFillsPerSec) + " /s · " +
-                                formatRate(s.ijcResetsPerSec) + " resets/s",
-                            mono = true,
-                        )
-                        PodroidListRow(
-                            label = stringResource(R.string.status_engine_idle),
-                            value = String.format(Locale.US, "%.1f%%", s.idlePercent),
-                            mono = true,
-                        )
-                        PodroidListRow(
-                            label = stringResource(R.string.status_engine_aot),
-                            value = s.aotHitPercent?.let { String.format(Locale.US, "%.1f%%", it) }
-                                ?: stringResource(R.string.status_engine_unavailable),
-                            mono = true,
-                        )
-                        s.vcpuGuestInsnsPerSec.forEachIndexed { index, mips ->
+                    when (page) {
+                        0 -> {
+                            PodroidSectionHeader(stringResource(R.string.status_vm_section))
+                            Surface(
+                                shape = MaterialTheme.shapes.large,
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                            ) {
+                                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
+                                    PodroidListRow(
+                                        label = stringResource(R.string.vm_status),
+                                        rightSlot = {
+                                            AnimatedContent(
+                                                targetState = vmStatusLabel(ui.vmState, ui.uptimeLabel),
+                                                label = "status_vm_status",
+                                            ) { text ->
+                                                Text(
+                                                    text = text,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    color = vmStatusColor(ui.vmState),
+                                                    textAlign = TextAlign.End,
+                                                )
+                                            }
+                                        },
+                                    )
+                                    PodroidListRow(
+                                        label = stringResource(R.string.backend),
+                                        value = backendLabel(ui.engineSelection, ui.backendId),
+                                        mono = true,
+                                    )
+                                    if (ui.backendId == "qemu") {
+                                        PodroidListRow(
+                                            label = stringResource(R.string.runtime_accelerator),
+                                            value = when (ui.runtimeAccelerator) {
+                                                RuntimeAccelerator.HENGE -> "Henge (vCPU)"
+                                                RuntimeAccelerator.TCG -> "TCG (vCPU)"
+                                                RuntimeAccelerator.MIXED -> stringResource(R.string.runtime_accelerator_mixed)
+                                                RuntimeAccelerator.UNKNOWN -> stringResource(R.string.runtime_accelerator_unknown)
+                                            },
+                                            mono = true,
+                                        )
+                                    }
+                                }
+                            }
+                            StatusMetricBar(
+                                label = stringResource(R.string.status_vm_ram_allocated),
+                                detail = HostMetrics.formatMb(ui.vmRamMb.toLong()),
+                                progress = if (metrics.emulatorRssMb != null && ui.vmRamMb > 0) {
+                                    HostMetrics.percent(metrics.emulatorRssMb, ui.vmRamMb.toLong())
+                                } else null,
+                                sublabel = metrics.emulatorRssMb?.let {
+                                    stringResource(R.string.status_emulator_rss, HostMetrics.formatMb(it))
+                                },
+                            )
                             PodroidListRow(
-                                label = stringResource(R.string.status_engine_vcpu, index),
-                                value = String.format(Locale.US, "%.1f MIPS", mips / 1_000_000.0),
+                                label = stringResource(R.string.cpu_cores),
+                                value = "${ui.vmCpus}",
+                            )
+                            // storage.img is the built-in Linux data volume, never the Windows disk.
+                            val windowsImage = ui.windowsImageName
+                            if (windowsImage != null) {
+                                PodroidListRow(
+                                    label = stringResource(R.string.status_vm_disk),
+                                    value = windowsImage.ifBlank { "—" },
+                                )
+                            } else {
+                                StatusMetricBar(
+                                    label = stringResource(R.string.status_vm_disk),
+                                    detail = "${HostMetrics.formatGb(metrics.vmDiskImageBytes)} / ${ui.storageSizeGb} GB",
+                                    progress = HostMetrics.percent(
+                                        metrics.vmDiskImageBytes,
+                                        ui.storageSizeGb.toLong() * 1024L * 1024L * 1024L,
+                                    ),
+                                )
+                            }
+                            PodroidListRow(
+                                label = stringResource(R.string.bandwidth_limit),
+                                value = if (ui.bandwidthMbps <= 0) {
+                                    stringResource(R.string.bandwidth_unlimited)
+                                } else {
+                                    "${ui.bandwidthMbps} Mbps"
+                                },
+                            )
+                            PodroidListRow(
+                                label = stringResource(R.string.load_balance),
+                                value = if (ui.loadBalanceEnabled) {
+                                    stringResource(R.string.on)
+                                } else {
+                                    stringResource(R.string.off)
+                                },
+                            )
+                            PodroidListRow(
+                                label = stringResource(R.string.port_forwards),
+                                value = "${ui.portForwardCount}",
+                            )
+
+                            PodroidSectionHeader(
+                                stringResource(R.string.status_vm_load_graph_title),
+                                markerShape = CircleShape,
+                                topPadding = PodroidTokens.Spacing.SM,
+                                bottomPadding = PodroidTokens.Spacing.XS,
+                            )
+                            VmLoadGraph(
+                                samples = ui.vmLoadHistory,
+                                currentPercent = ui.vmLoadPercent,
+                                unavailableReason = when {
+                                    ui.vmState !is VmState.Running -> stringResource(R.string.status_vm_load_stopped)
+                                    ui.vmLoadGraphUnavailable == "avf" -> stringResource(R.string.status_vm_load_avf_only)
+                                    else -> null
+                                },
+                                modifier = Modifier.padding(bottom = PodroidTokens.Spacing.SM),
+                            )
+
+                            // Performance diagnostics sit directly under the VM CPU load
+                            // graph so the two can be read together: the graph shows the
+                            // guest's own load, this section shows the HOST side (shared
+                            // CPU, swap pressure, temperature) that explains it.
+                            PodroidSectionHeader(stringResource(R.string.status_perf_section))
+                            // Hidden until the first delta lands. On a locked-down device
+                            // /proc/stat and /proc/vmstat are EACCES, but /proc/meminfo and
+                            // the thermal zones still work, so the section shows whatever
+                            // subset survived rather than nothing at all.
+                            val hostCpu = ui.hostCpuPercent
+                            // Any surviving signal is enough to show the section; on a
+                            // locked-down device that is memory + temperature only.
+                            if (ui.diagnosticsReady) {
+                                val verdict = perfVerdict(ui.bottleneck)
+                                Text(
+                                    text = stringResource(verdict.first),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = verdict.second,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                if (hostCpu != null) {
+                                    StatusMetricBar(
+                                        label = stringResource(R.string.status_perf_host_cpu),
+                                        detail = "${hostCpu.roundToInt()}%",
+                                        progress = hostCpu / 100f,
+                                    )
+                                }
+                                // Without /proc/vmstat we only have the NET movement of the
+                                // swap level, so say it is an estimate instead of implying a
+                                // precise in/out split we cannot measure.
+                                val swapIn = ui.swapInKbPerSec
+                                val pagingValue = if (swapIn != null) {
+                                    stringResource(
+                                        R.string.status_perf_swap_rate_value,
+                                        formatSwapRate(swapIn),
+                                        formatSwapRate(ui.swapOutKbPerSec ?: 0L),
+                                    )
+                                } else {
+                                    stringResource(
+                                        R.string.status_perf_swap_rate_net,
+                                        formatSwapRate(ui.swapNetKbPerSec),
+                                    )
+                                }
+                                PodroidListRow(
+                                    label = stringResource(R.string.status_perf_swap_rate),
+                                    value = pagingValue,
+                                    mono = true,
+                                )
+                                if (ui.swapTotalMb > 0) {
+                                    PodroidListRow(
+                                        label = stringResource(R.string.status_perf_swap_usage),
+                                        value = "${HostMetrics.formatMb(ui.swapUsedMb)} / ${HostMetrics.formatMb(ui.swapTotalMb)}",
+                                        mono = true,
+                                    )
+                                }
+                                ui.cpuTempC?.let { temp ->
+                                    PodroidListRow(
+                                        label = stringResource(R.string.status_perf_temperature),
+                                        value = "${temp.roundToInt()} °C",
+                                        mono = true,
+                                    )
+                                }
+                            }
+                        }
+                        1 -> {
+                            // Aurora engine counters. The engine only emits this block when
+                            // the interval is non-zero, so an idle section explains the
+                            // switch instead of showing a wall of zero-valued rows.
+                            PodroidSectionHeader(stringResource(R.string.status_engine_section))
+                            val interval = ui.hengeStatsInterval
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(PodroidTokens.Spacing.XS),
+                            ) {
+                                for (seconds in listOf(0, 1, 2, 5)) {
+                                    FilterChip(
+                                        selected = interval == seconds,
+                                        onClick = {
+                                            viewModel.clearExportError()
+                                            viewModel.setHengeStatsInterval(seconds)
+                                        },
+                                        label = { Text(engineIntervalLabel(seconds)) },
+                                        colors = PodroidChipColors(),
+                                    )
+                                }
+                            }
+                            if (interval == 0) {
+                                Text(
+                                    text = stringResource(R.string.status_engine_disabled),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Text(
+                                    text = stringResource(R.string.status_engine_disabled_hint),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            } else {
+                                if (hengeStats == null) {
+                                    Text(
+                                        text = stringResource(R.string.status_engine_restart_hint),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                hengeStats?.let { s ->
+                                    val latestUptime = statsHistory.lastOrNull()?.uptimeSec ?: 0.0
+                                    val window = statsHistory.filter { it.uptimeSec >= latestUptime - 60.0 }
+                                    EngineStatsGraph(
+                                        samples = window.mapNotNull { it.guestMips },
+                                        currentValue = s.guestMips,
+                                        valueLabel = stringResource(R.string.status_engine_guest_mips),
+                                        unavailableReason = if (s.guestMips == null) stringResource(R.string.status_engine_unavailable) else null,
+                                    )
+                                    PodroidSectionHeader(stringResource(R.string.stats_jit))
+                                    PodroidListRow(
+                                        label = stringResource(R.string.status_engine_blocks),
+                                        value = formatRate(s.blocksPerSec) + " /s",
+                                        mono = true,
+                                    )
+                                    PodroidListRow(
+                                        label = stringResource(R.string.status_engine_translate),
+                                        value = formatRate(s.translatedPerSec) + " /s · " +
+                                            String.format(Locale.US, "%.1f%%", s.translateTimePercent),
+                                        mono = true,
+                                    )
+                                    PodroidListRow(
+                                        label = stringResource(R.string.status_engine_translate_latency),
+                                        value = s.translateMicros?.let { String.format(Locale.US, "%.1f µs", it) }
+                                            ?: stringResource(R.string.status_engine_unavailable),
+                                        mono = true,
+                                    )
+                                    PodroidListRow(
+                                        label = stringResource(R.string.status_engine_cache),
+                                        value = "${s.blocksHeld} · " +
+                                            String.format(Locale.US, "%.1f MB", s.jitMb),
+                                        mono = true,
+                                    )
+                                    PodroidSectionHeader(stringResource(R.string.stats_mmu))
+                                    PodroidListRow(
+                                        label = stringResource(R.string.status_engine_slow_mem),
+                                        value = formatRate(s.slowMemPerSec) + " /s",
+                                        mono = true,
+                                    )
+                                    PodroidListRow(
+                                        label = stringResource(R.string.status_engine_tlb),
+                                        value = formatRate(s.tlbFlushPerSec) + " /s · " +
+                                            (s.refillWalksPerSec?.let { formatRate(it) + " walks/s" }
+                                                ?: stringResource(R.string.status_engine_unavailable)),
+                                        mono = true,
+                                    )
+                                    PodroidListRow(
+                                        label = stringResource(R.string.status_engine_ijc),
+                                        value = formatRate(s.ijcFillsPerSec) + " /s · " +
+                                            formatRate(s.ijcResetsPerSec) + " resets/s",
+                                        mono = true,
+                                    )
+                                    PodroidSectionHeader(stringResource(R.string.stats_events))
+                                    PodroidListRow(
+                                        label = stringResource(R.string.status_engine_sysreg),
+                                        value = formatRate(s.sysregPerSec) + " /s",
+                                        mono = true,
+                                    )
+                                    PodroidListRow(
+                                        label = stringResource(R.string.status_engine_irq),
+                                        value = formatRate(s.interruptsPerSec) + " / " +
+                                            formatRate(s.exceptionsPerSec) + " /s",
+                                        mono = true,
+                                    )
+                                    PodroidListRow(
+                                        label = stringResource(R.string.status_engine_idle),
+                                        value = String.format(Locale.US, "%.1f%%", s.idlePercent),
+                                        mono = true,
+                                    )
+                                    PodroidListRow(
+                                        label = stringResource(R.string.status_engine_aot),
+                                        value = s.aotHitPercent?.let { String.format(Locale.US, "%.1f%%", it) }
+                                            ?: stringResource(R.string.status_engine_unavailable),
+                                        mono = true,
+                                    )
+                                    if (s.vcpuGuestInsnsPerSec.isNotEmpty()) PodroidSectionHeader(stringResource(R.string.stats_cpu))
+                                    s.vcpuGuestInsnsPerSec.forEachIndexed { index, mips ->
+                                        PodroidListRow(
+                                            label = stringResource(R.string.status_engine_vcpu, index),
+                                            value = String.format(Locale.US, "%.1f MIPS", mips / 1_000_000.0),
+                                            mono = true,
+                                        )
+                                    }
+                                }
+                                PodroidGhostButton(
+                                    text = stringResource(R.string.status_engine_export),
+                                    enabled = hengeStats != null,
+                                    onClick = { viewModel.exportStats(context) },
+                                )
+                            }
+                            exportError?.let { message ->
+                                Text(
+                                    text = message,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                        }
+                        else -> {
+                            PodroidSectionHeader(
+                                stringResource(R.string.status_phone_section),
+                                topPadding = PodroidTokens.Spacing.XS,
+                            )
+                            StatusMetricBar(
+                                label = stringResource(R.string.ram_label),
+                                detail = "${HostMetrics.formatMb(phoneRamUsedMb)} / ${HostMetrics.formatMb(metrics.phoneTotalRamMb)}",
+                                progress = HostMetrics.percent(phoneRamUsedMb, metrics.phoneTotalRamMb),
+                            )
+                            StatusMetricBar(
+                                label = stringResource(R.string.storage),
+                                detail = "${HostMetrics.formatGb(phoneStorageUsedGb)} / ${HostMetrics.formatGb(metrics.phoneStorageTotalGb)}",
+                                progress = HostMetrics.percent(phoneStorageUsedGb, metrics.phoneStorageTotalGb),
+                            )
+                            PodroidListRow(
+                                label = stringResource(R.string.cpu_cores),
+                                value = "${metrics.phoneCpuCores}",
+                            )
+                            // /proc/loadavg is SELinux-blocked for third-party apps on modern
+                            // Android, so this is usually absent; hide the row rather than
+                            // show a permanent placeholder.
+                            if (metrics.loadAvg1 != null) {
+                                PodroidListRow(
+                                    label = stringResource(R.string.status_load_average),
+                                    value = String.format(
+                                        "%.2f · %.2f · %.2f",
+                                        metrics.loadAvg1,
+                                        metrics.loadAvg5,
+                                        metrics.loadAvg15,
+                                    ),
+                                    mono = true,
+                                )
+                            }
+
+                            PodroidListRow(
+                                label = stringResource(R.string.phone_ip),
+                                value = ui.phoneIp,
                                 mono = true,
                             )
+                            // A phone can hold several addresses at once (mobile data plus a WiFi or
+                            // USB tether). Forwards listen on all of them, so listing the rest saves
+                            // the user guessing which one a given PC can actually reach.
+                            ui.phoneAddresses
+                                .filter { it.address != ui.phoneIp }
+                                .forEach { extra ->
+                                    PodroidListRow(
+                                        label = stringResource(R.string.phone_ip_also, extra.iface),
+                                        value = extra.address,
+                                        mono = true,
+                                    )
+                                }
                         }
                     }
-                    PodroidGhostButton(
-                        text = stringResource(R.string.status_engine_export),
-                        enabled = hengeStats != null,
-                        onClick = { viewModel.exportStats(context) },
-                    )
-                }
-                exportError?.let { message ->
                     Text(
-                        text = message,
+                        text = stringResource(R.string.status_refresh_hint),
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = PodroidTokens.Spacing.SM),
                     )
                 }
-
-                Text(
-                    text = stringResource(R.string.status_refresh_hint),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(top = PodroidTokens.Spacing.SM),
-                )
             }
         }
     }
@@ -477,9 +516,11 @@ private fun StatusMetricBar(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(label, style = MaterialTheme.typography.bodyMedium)
+            Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
             Text(
                 detail,
+                modifier = Modifier.weight(1.6f),
+                textAlign = TextAlign.End,
                 style = MaterialTheme.typography.bodyMedium,
                 fontFamily = FontFamily.Monospace,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,

@@ -319,6 +319,12 @@
     <string name="status_perf_thermal">The SoC is hot, so the governor may already be trimming clocks. Let the phone cool or expect lower sustained speed.</string>
 
     <!-- Aurora engine counters: parsed from the HengE stats block. -->
+    <string name="stats_overview">Overview</string>
+    <string name="stats_engine">Engine</string>
+    <string name="stats_jit">Translation</string>
+    <string name="stats_mmu">Memory and branches</string>
+    <string name="stats_events">Events and idle time</string>
+    <string name="stats_cpu">Per-core throughput</string>
     <string name="status_engine_section">Engine counters</string>
     <string name="status_engine_disabled">Engine counters are off</string>
     <string name="status_engine_disabled_hint">Enable counters to make the engine report its own JIT, MMU and interrupt activity. Changing the interval applies after the VM restarts.</string>
