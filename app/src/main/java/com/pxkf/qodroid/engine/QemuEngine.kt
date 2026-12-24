@@ -902,8 +902,18 @@ class QemuEngine @Inject constructor(
         File(qmpSocketPath).delete()
         File(hostSockPath).delete()
 
+        var tpm: DesktopLabTpm? = null
         try {
-            val cmd = buildCommand(qemuExe, portForwards, config)
+            val cmd = buildCommand(qemuExe, portForwards, config).toMutableList()
+            if (!isX86 && isDesktopLab(config) &&
+                (DesktopLabTpm.hasIdentity(context) || settingsRepository.desktopLabTpmEnabled())) {
+                _bootStage.value = "Starting desktop TPM 2.0..."
+                withContext(Dispatchers.IO) {
+                    val session = DesktopLabTpm.start(context)
+                    tpm = session
+                    session.attach(cmd)
+                }
+            }
             Log.d(TAG, "Launching QEMU with ${cmd.size} args: $cmd")
 
             // virtiofsd must be listening before QEMU's vhost-user-fs-pci device
@@ -1115,6 +1125,7 @@ class QemuEngine @Inject constructor(
                     VmState.Error("QEMU failed to create sockets within ${SOCKET_READY_TIMEOUT_MS / 1000}s")
                 proc.destroy()
             } else {
+                tpm?.resumeVerified(QmpClient(qmpSocketPath))
                 // Primary readiness is the UEFI firmware marker the detector
                 // is configured for. This is only a safety net so the UI never
                 // strands in Starting, and it logs loudly rather than silently
@@ -1189,6 +1200,14 @@ class QemuEngine @Inject constructor(
             Log.e(TAG, "Failed to start QEMU", e)
             _state.value = VmState.Error(e.message ?: "Unknown error")
             cleanup()
+        } finally {
+            tpm?.let { session ->
+                withContext(NonCancellable + Dispatchers.IO) {
+                    runCatching { session.close() }.onFailure { error ->
+                        Log.w(TAG, "Desktop TPM shutdown failed", error)
+                    }
+                }
+            }
         }
     }
 
@@ -2208,10 +2227,7 @@ class QemuEngine @Inject constructor(
                 append(",hostfwd=${rule.protocol}:$hostAddr:${rule.hostPort}-:${rule.guestPort}")
             }
         }
-        val desktopLab = BuildConfig.DEBUG && context.packageName == "com.pxkf.qodroid.aurorajit" &&
-            config.vmMode == VmMode.WINDOWS && config.customImagePath ==
-            File(context.filesDir, "win11/Win11-ARM64.qcow2").absolutePath
-        if (desktopLab) {
+        if (isDesktopLab(config)) {
             // Audit mode runs as a local administrator. No guest network or
             // port forwards. Keep diagnostics separate from the UI's QMP.
             args += "-nic"; args += "none"
@@ -2298,6 +2314,11 @@ class QemuEngine @Inject constructor(
      */
     private fun ensureStorageImage(storageSizeGb: Int): File =
         com.pxkf.qodroid.util.StorageImage.ensure(context.filesDir, storageSizeGb)
+
+    private fun isDesktopLab(config: VmConfig): Boolean =
+        BuildConfig.DEBUG && context.packageName == DesktopLabDisk.PACKAGE_NAME &&
+            config.vmMode == VmMode.WINDOWS &&
+            DesktopLabDisk.ownsPath(context.filesDir, config.customImagePath)
 
     /**
      * Restore the pristine arm64 varstore before an ISO boot. AAVMF_VARS.fd

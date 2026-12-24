@@ -24,6 +24,13 @@ val podroidQemuVersionX8664 =
 android {
     namespace = "com.pxkf.qodroid"
     ndkVersion = providers.gradleProperty("auroraNdk").getOrElse("27.3.13750724")
+    if (providers.gradleProperty("auroraLab").orNull == "true") {
+        val tpmOutput = layout.buildDirectory.dir("aurora-tpm").get().asFile
+        sourceSets.getByName("debug").apply {
+            jniLibs.srcDir(tpmOutput.resolve("jniLibs"))
+            assets.srcDir(tpmOutput.resolve("assets"))
+        }
+    }
     compileSdk {
         version = release(36) {
             minorApiLevel = 1

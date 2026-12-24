@@ -25,9 +25,8 @@ scratch=$(mktemp -d -p "$HOME")
 mkdir -p build/windows
 7z x "$iso" -o"$scratch" sources/install.wim
 wiminfo "$scratch/sources/install.wim"
-bash tests/aurorajit/windows/prepare-desktop.sh "$scratch/sources/install.wim" 1 build/windows/Win11-Pro-ARM64-base.qcow2
+bash tests/aurorajit/windows/prepare-desktop.sh "$scratch/sources/install.wim" 1 build/windows/Win11-Pro-ARM64-base.qcow2 build/windows/Win11-ARM64.qcow2
 bash tests/aurorajit/windows/make-winpe.sh "$iso" build/windows/AVM-BCD.img --provision-desktop
-(cd build/windows && qemu-img create -f qcow2 -F qcow2 -b Win11-Pro-ARM64-base.qcow2 Win11-ARM64.qcow2)
 ```
 
 基础盘已包含 Windows、MSR 和空的 EFI 分区。差分盘以相对路径引用同目录基础盘，两个文件必须成对保留。下面仅用于**全新的实验安装**。脚本拒绝覆盖同名文件。手机暂存时需要约两份基础盘的空间。先安装 [v8 实验 APK](../README.md)。
@@ -58,3 +57,31 @@ test ! -e Win11-standalone.qcow2 && qemu-img convert -p -O qcow2 Win11-backup.qc
 qemu-img check Win11-standalone.qcow2
 qemu-img info Win11-standalone.qcow2
 ```
+
+## 切换到独立 RAW 系统盘
+
+关闭 Windows，并在复制和验证期间保持关机。在可访问完整 backing 链的目录中，用新的输出文件名生成稀疏 RAW 副本。可用空间需覆盖实际写入的数据。RAW 的逻辑容量等于虚拟盘容量。
+
+```bash
+test ! -e Win11-ARM64-standalone.img &&
+qemu-img convert -p -f qcow2 -O raw -S 4k Win11-ARM64.qcow2 Win11-ARM64-standalone.img &&
+qemu-img compare -f qcow2 -F raw Win11-ARM64.qcow2 Win11-ARM64-standalone.img
+```
+
+确认比对成功后，将副本放到实验包的私有目录 `files/win11/Win11-ARM64-standalone.img`，保留稀疏空洞。安装支持该命令的 AuroraJIT 实验 APK 后执行：
+
+```powershell
+adb -s $serial shell content call --uri content://com.pxkf.qodroid.aurorajit.control --method lab-desktop-raw
+```
+
+返回 `ok desktop lab uses standalone RAW` 后，下次启动通过 QEMU RAW 块驱动访问系统盘。Windows 继续使用 NVMe，实验桌面仍在离线模式运行。原 QCOW2 链保留切换时的内容，切换后的 Windows 写入保存在 RAW 盘中。
+
+## 启用 TPM 2.0
+
+带 swtpm 的 AuroraJIT APK 支持通过 QEMU TPM TIS 向 ARM64 Windows 实验桌面提供 TPM 2.0。在 WSL 中准备过 QEMU 构建依赖后，运行 `bash build-tools/build-wsl-tpm.sh`，再打包 AuroraJIT APK。关闭虚拟机后执行：
+
+```powershell
+adb -s $serial shell content call --uri content://com.pxkf.qodroid.aurorajit.control --method lab-desktop-tpm
+```
+
+QEMU 会在启动客户机前核对 TPM 设备绑定。备份启用 TPM 的 Windows 时，同时保存系统盘、实验包中的 `no_backup/desktop-tpm2` 和 `files/win11/desktop-tpm2.bound`。启用 BitLocker 时保存恢复密钥。TPM 与 UEFI Secure Boot 是独立功能。

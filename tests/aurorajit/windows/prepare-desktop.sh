@@ -2,11 +2,18 @@
 # Only operate on newly created files, never a host block device. The WIM
 # must be a private, disposable extraction from the original ISO.
 set -euo pipefail
-[[ $# == 3 ]] || { echo 'Usage: prepare-desktop.sh extracted.wim index new.qcow2'; exit 2; }
+[[ $# == 3 || $# == 4 ]] ||
+    { echo 'Usage: prepare-desktop.sh extracted.wim index new-base.qcow2 [new-overlay.qcow2]'; exit 2; }
 src=$(realpath -e "$1")
 index=$2
 out=$(realpath -m "$3")
 [[ -f "$src" && "$index" =~ ^[1-9][0-9]*$ && ! -e "$out" && ! -L "$3" ]]
+overlay=
+if [[ $# == 4 ]]; then
+    overlay=$(realpath -m "$4")
+    [[ "$overlay" != "$out" && "$(dirname "$overlay")" == "$(dirname "$out")" &&
+       ! -e "$overlay" && ! -L "$4" ]]
+fi
 here=$(dirname "$(realpath "$0")")
 work=$(mktemp -d -p "$(dirname "$src")" avm-desktop-XXXXXXXX)
 echo "$work"
@@ -39,3 +46,10 @@ qemu-img convert -p -m 8 -O qcow2 -o cluster_size=65536 prefix windows.ntfs suff
 qemu-img check "$out"
 qemu-img info "$out"
 sha256sum "$out"
+if [[ -n "$overlay" ]]; then
+    # 128 KiB / 32 subclusters = 4 KiB. Aligned first writes to the
+    # overlay can allocate one subcluster without copying the backing cluster.
+    (set -o noclobber; : > "$overlay")
+    qemu-img create -q -f qcow2 -F qcow2 -b "$(basename "$out")" \
+        -o cluster_size=131072,extended_l2=on "$overlay"
+fi

@@ -17,6 +17,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.pxkf.qodroid.engine.DesktopLabDisk
 import com.pxkf.qodroid.engine.EngineSelection
 import com.pxkf.qodroid.engine.LinuxBootMode
 import com.pxkf.qodroid.engine.VmArch
@@ -24,11 +25,13 @@ import com.pxkf.qodroid.engine.VmMode
 import com.pxkf.qodroid.engine.avf.AvfCpuPolicy
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
 import javax.inject.Inject
@@ -60,6 +63,7 @@ class SettingsRepository @Inject constructor(
         val KEY_STORAGE_GB             = intPreferencesKey("storage_gb")
         val KEY_STORAGE_ACCESS_ENABLED = booleanPreferencesKey("storage_access_enabled")
         val KEY_SETUP_DONE             = booleanPreferencesKey("setup_done")
+        private val KEY_DESKTOP_LAB_TPM = booleanPreferencesKey("desktop_lab_tpm2")
         val KEY_SSH_ENABLED            = booleanPreferencesKey("ssh_enabled")
         val KEY_AUTO_LOGIN             = booleanPreferencesKey("auto_login")
         val KEY_VM_ARCH                = stringPreferencesKey("vm_arch")
@@ -528,8 +532,8 @@ class SettingsRepository @Inject constructor(
      * Neither filenames nor QEMU arguments come from the calling process. */
     internal suspend fun configureDesktopLab(): String {
         if (!com.pxkf.qodroid.BuildConfig.DEBUG ||
-            context.packageName != "com.pxkf.qodroid.aurorajit") return "error unavailable"
-        val disk = File(context.filesDir, "win11/Win11-ARM64.qcow2")
+            context.packageName != DesktopLabDisk.PACKAGE_NAME) return "error unavailable"
+        val disk = File(context.filesDir, DesktopLabDisk.OVERLAY)
         val base = File(disk.parentFile, "Win11-Pro-ARM64-base.qcow2")
         if (!disk.isFile || !disk.canWrite() || !base.isFile || base.canWrite()) {
             return "error stage the read-only base and writable desktop overlay first"
@@ -558,6 +562,47 @@ class SettingsRepository @Inject constructor(
         }
         return result
     }
+
+    /** Switch an existing lab to the verified standalone copy for its next boot. */
+    internal suspend fun activateDesktopLabRaw(): String {
+        val overlay = File(context.filesDir, DesktopLabDisk.OVERLAY).absolutePath
+        val raw = File(context.filesDir, DesktopLabDisk.STANDALONE)
+        val size = raw.length()
+        if (!raw.isFile || !raw.canRead() || !raw.canWrite() || size == 0L || size % 512L != 0L) {
+            return "error stage the verified standalone RAW disk first"
+        }
+        var result = "error incompatible desktop lab configuration"
+        context.dataStore.edit { prefs ->
+            if (prefs[KEY_VM_MODE] != VmMode.WINDOWS.name ||
+                prefs[KEY_VM_ARCH] != VmArch.ARM64.name ||
+                prefs[KEY_ENGINE_SELECTION] != EngineSelection.QEMU.name ||
+                prefs[KEY_QEMU_DISK_INTERFACE] != "nvme"
+            ) return@edit
+            val currentDisk = prefs[KEY_CUSTOM_IMAGE_PATH_ARM64]
+            if (currentDisk != overlay && currentDisk != raw.absolutePath) return@edit
+            prefs[KEY_CUSTOM_IMAGE_PATH_ARM64] = raw.absolutePath
+            result = "ok desktop lab uses standalone RAW"
+        }
+        return result
+    }
+
+    internal suspend fun enableDesktopLabTpm(): String {
+        var result = "error configure the ARM64 Windows desktop lab first"
+        context.dataStore.edit { prefs ->
+            val disk = prefs[KEY_CUSTOM_IMAGE_PATH_ARM64].orEmpty()
+            if (prefs[KEY_VM_MODE] == VmMode.WINDOWS.name &&
+                prefs[KEY_VM_ARCH] == VmArch.ARM64.name &&
+                prefs[KEY_ENGINE_SELECTION] == EngineSelection.QEMU.name &&
+                DesktopLabDisk.ownsPath(context.filesDir, disk)) {
+                prefs[KEY_DESKTOP_LAB_TPM] = true
+                result = "ok desktop TPM 2.0 enabled for the next boot"
+            }
+        }
+        return result
+    }
+
+    internal suspend fun desktopLabTpmEnabled(): Boolean =
+        context.dataStore.data.first()[KEY_DESKTOP_LAB_TPM] == true
 
     suspend fun setDarkTheme(value: Boolean) {
         setThemeMode(if (value) ThemeMode.DARK else ThemeMode.LIGHT)
@@ -745,8 +790,52 @@ class SettingsRepository @Inject constructor(
         }
     }
     suspend fun setLinuxBootMode(value: LinuxBootMode)   = set(KEY_LINUX_BOOT_MODE, value.name)
-    suspend fun setWindowsIsoPath(value: String) =
-        set(if (vmArch.first() == VmArch.X86_64) KEY_WINDOWS_ISO_PATH_X86 else KEY_WINDOWS_ISO_PATH_ARM64, value)
+    suspend fun setWindowsIsoPath(value: String) {
+        val stored = importIsoToInternal(value)
+        set(if (vmArch.first() == VmArch.X86_64) KEY_WINDOWS_ISO_PATH_X86 else KEY_WINDOWS_ISO_PATH_ARM64, stored)
+    }
+
+    /**
+     * Shared-storage ISOs are read through FUSE/sdcardfs, whose random-read
+     * path stalls Windows Setup's WIM extraction. Copy the installer into
+     * app-internal storage (direct F2FS) once, and use the fast path after.
+     * The original file is never modified or deleted.
+     */
+    private suspend fun importIsoToInternal(value: String): String = withContext(Dispatchers.IO) {
+        val external = value.startsWith("/sdcard/") || value.startsWith("/storage/")
+        if (!external) return@withContext value
+        val src = File(value)
+        if (!src.isFile) return@withContext value
+        val dir = File(context.filesDir, "win11").apply { mkdirs() }
+        val dst = File(dir, "install.iso")
+        if (dst.isFile && dst.length() == src.length()) return@withContext dst.absolutePath
+        val tmp = File(dir, "install.iso.part")
+        try {
+            src.inputStream().use { input ->
+                tmp.outputStream().use { output ->
+                    val buffer = ByteArray(4 * 1024 * 1024)
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        output.write(buffer, 0, n)
+                    }
+                    output.fd.sync()
+                }
+            }
+            if (tmp.length() != src.length()) {
+                tmp.delete()
+                return@withContext value
+            }
+            if (!tmp.renameTo(dst)) {
+                tmp.delete()
+                return@withContext value
+            }
+            dst.absolutePath
+        } catch (_: Exception) {
+            tmp.delete()
+            value
+        }
+    }
     suspend fun setWindowsDriverIsoPath(value: String) =
         set(if (vmArch.first() == VmArch.X86_64) KEY_WINDOWS_DRIVER_ISO_X86 else KEY_WINDOWS_DRIVER_ISO_ARM64, value)
     suspend fun setBootFromIso(value: Boolean)            = set(KEY_BOOT_FROM_ISO, value)

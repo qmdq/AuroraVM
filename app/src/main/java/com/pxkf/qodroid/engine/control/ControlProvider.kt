@@ -33,6 +33,8 @@ import com.pxkf.qodroid.data.repository.AddRuleResult
 import com.pxkf.qodroid.data.repository.PortForwardRepository
 import com.pxkf.qodroid.data.repository.PortForwardRule
 import com.pxkf.qodroid.data.repository.SettingsRepository
+import com.pxkf.qodroid.engine.DesktopLabDisk
+import com.pxkf.qodroid.engine.DesktopLabTpm
 import com.pxkf.qodroid.engine.EngineHolder
 import com.pxkf.qodroid.engine.EngineSelection
 import com.pxkf.qodroid.engine.LinuxBootMode
@@ -272,9 +274,24 @@ class ControlProvider : ContentProvider() {
 
     private suspend fun execute(ctx: Context, method: String, arg: String?): String {
         val ep = EntryPointAccessors.fromApplication(ctx, ControlProviderEntryPoint::class.java)
-        if (com.pxkf.qodroid.BuildConfig.DEBUG && ctx.packageName == "com.pxkf.qodroid.aurorajit" &&
-            method == "lab-desktop" && arg == null && Binder.getCallingUid() == 2000) {
-            return ep.settingsRepository().configureDesktopLab()
+        if (BuildConfig.DEBUG && ctx.packageName == DesktopLabDisk.PACKAGE_NAME &&
+            arg == null && Binder.getCallingUid() == Process.SHELL_UID) {
+            when (method) {
+                "lab-desktop" -> return ep.settingsRepository().configureDesktopLab()
+                "lab-desktop-raw", "lab-desktop-tpm" -> {
+                    val engine = ep.engineHolder()
+                    val state = engine.state.value
+                    if (state is VmState.Starting || state is VmState.Running ||
+                        engine.stopping.value || engine.emulatorPid() != null) {
+                        return "error shut down the VM before changing desktop hardware"
+                    }
+                    if (method == "lab-desktop-tpm") {
+                        if (!DesktopLabTpm.isPackaged(ctx)) return "error swtpm backend missing from APK"
+                        return ep.settingsRepository().enableDesktopLabTpm()
+                    }
+                    return ep.settingsRepository().activateDesktopLabRaw()
+                }
+            }
         }
         return when (val command = parseCommand(method, arg)) {
             ControlCommand.State -> handleState(ep)

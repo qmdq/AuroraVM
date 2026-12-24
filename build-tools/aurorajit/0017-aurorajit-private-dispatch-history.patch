@@ -1,0 +1,59 @@
+--- a/accel/henge/engine/core/machine.h
++++ b/accel/henge/engine/core/machine.h
+@@ -243,5 +243,3 @@
+-    uint64_t recent[16];      /* debugging: the last blocks the dispatcher entered (pc | el) */
+     struct { uint64_t from, to, spsr; uint32_t kind, el; } elchg[16]; /* debugging: last exception entries (kind = type) and ERETs (kind 9) */
+     uint32_t nelchg;
+-    uint64_t nrecent;
+     uint64_t translate_ticks, translated_insns, translated_words; /* time spent translating, guest and host code size */
+@@ -339,4 +337,7 @@
+     uint64_t large_2m_bloom[64];
+     uint64_t large_big_bloom[8];
+     uint64_t last_refill_key;
++    /* Recent block PCs for this vCPU's fault reports (pc | el). */
++    uint64_t recent_blocks[16];
++    unsigned recent_block_head;
+ } HvPerCpu;
+--- a/accel/henge/engine/core/dispatch.c
++++ b/accel/henge/engine/core/dispatch.c
+@@ -1031,3 +1031,6 @@
+-            for (int k = 15; k >= 0; k--) fprintf(stderr, " %llx", (unsigned long long)m->stats.recent[(m->stats.nrecent - 1 - k) & 15]);
++            HvPerCpu *percpu = cpu->pc_state;
++            for (unsigned k = 0; k < 16; k++)
++                fprintf(stderr, " %llx", (unsigned long long)
++                        percpu->recent_blocks[(percpu->recent_block_head + k) & 15]);
+             fprintf(stderr, "\n  (%s) el changes, oldest first:\n", what);
+             for (int k = 15; k >= 0; k--) {
+@@ -1785,4 +1788,5 @@
+ static int run_loop(HvCpu *cpu, int one) {
+     HvMachine *m = cpu->m;
++    HvPerCpu *percpu = cpu->pc_state;
+     uint32_t since_tick = 0;
+     HvAdpf *adpf = one ? NULL : m->aurora_adpf;
+@@ -1886,4 +1890,5 @@
+                 for (int k = 0; k < 16; k++)
+-                    fprintf(stderr, " %llx", (unsigned long long)m->stats.recent[(m->stats.nrecent + k) & 15]);
++                    fprintf(stderr, " %llx", (unsigned long long)
++                            percpu->recent_blocks[(percpu->recent_block_head + k) & 15]);
+                 fprintf(stderr, "\n");
+             }
+@@ -2034,4 +2039,4 @@
+         if (m->stats_interval) m->stats.why[why]++;
+-        m->stats.recent[m->stats.nrecent++ & 15] = cpu->pc | cpu->el;
++        percpu->recent_blocks[percpu->recent_block_head++ & 15] = cpu->pc | cpu->el;
+         if (why == 5 && m->stats_interval) {
+             int kind = 6;
+@@ -2054,10 +2059,11 @@
+         cpu->last_stub = 0;
+         cpu->icount++;
+-        m->stats.blocks++;
+         if (m->stats_interval) {
+             unsigned ci = cpu->index < HV_MAX_CPUS ? cpu->index : 0;
++            m->stats.blocks++;
+             m->stats.guest_insns += b->ninsns;
+             m->stats.guest_insns_n[ci] += b->ninsns;
++            if (cpu->index == 0 && (m->stats.blocks & 0xfff) == 0)
++                print_stats(cpu, 0);
+         }
+-        if (m->stats_interval && cpu->index == 0 && (m->stats.blocks & 0xfff) == 0) print_stats(cpu, 0);
+         if (m->gen_checks && ((uint64_t)(b->code - m->jit.base) >= m->jit.used || b->jit_gen != __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)))
