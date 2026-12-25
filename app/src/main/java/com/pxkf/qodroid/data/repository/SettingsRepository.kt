@@ -113,6 +113,9 @@ class SettingsRepository @Inject constructor(
          *  after each I/O instead of sleeping, cutting the wakeup latency that
          *  dominates low-queue-depth random I/O. Costs CPU/heat, so default off. */
         val KEY_QEMU_IO_POLL            = booleanPreferencesKey("qemu_io_poll")
+        /** NVMe inline-io (0027): submit the SQ in the doorbell write and post CQEs in the
+         *  block completion instead of scheduling a BH; one main-loop wakeup less per command. */
+        val KEY_QEMU_NVME_INLINE_IO     = booleanPreferencesKey("qemu_nvme_inline_io")
         val KEY_QEMU_TPM2               = booleanPreferencesKey("qemu_tpm2")
         val KEY_QEMU_NIC_MODEL         = stringPreferencesKey("qemu_nic_model")
         val KEY_QEMU_VGA_MODEL         = stringPreferencesKey("qemu_vga_model")
@@ -130,6 +133,10 @@ class SettingsRepository @Inject constructor(
         val KEY_HENGE_STATS_INTERVAL   = intPreferencesKey("henge_stats_interval")
         /** Write the runtime parameter log (JSONL under files/diagnostics/perflog) while the VM runs. */
         val KEY_PERF_LOG_AUTOSTART     = booleanPreferencesKey("perf_log_autostart")
+        /** New qcow2 images: sub-cluster allocation (4 KiB writes no longer write a 64 KiB cluster). */
+        val KEY_QCOW2_EXTENDED_L2      = booleanPreferencesKey("qcow2_extended_l2")
+        /** New qcow2 images: defer refcount fsyncs to the guest's flush (repairable leak after a crash). */
+        val KEY_QCOW2_LAZY_REFCOUNTS   = booleanPreferencesKey("qcow2_lazy_refcounts")
         val KEY_QEMU_HIGHMEM           = booleanPreferencesKey("qemu_highmem")
         /** Share Downloads through virtiofs (vhost-user-fs) instead of virtio-9p.
          *  Requires the packaged virtiofsd daemon + guest WinFsp/viofs install. */
@@ -383,6 +390,7 @@ class SettingsRepository @Inject constructor(
     /** Busy-poll the disk iothread briefly after I/O for lower random-I/O latency
      *  at the cost of CPU/heat. Default off. */
     val qemuIoPoll           = pref(KEY_QEMU_IO_POLL, false)
+    val qemuNvmeInlineIo     = pref(KEY_QEMU_NVME_INLINE_IO, true)
     val qemuTpm2             = pref(KEY_QEMU_TPM2, false)
     /** Host sound card model, or "none". Backed by the vendored QEMU's AAudio
      *  backend, the only audio path an unprivileged Android app can reach. */
@@ -430,6 +438,8 @@ class SettingsRepository @Inject constructor(
     /** 0 keeps the engine counters off; 1/2/5 emits a stats block that often. */
     val hengeStatsInterval   = pref(KEY_HENGE_STATS_INTERVAL, 0)
     val perfLogAutoStart     = pref(KEY_PERF_LOG_AUTOSTART, true)
+    val qcow2ExtendedL2      = pref(KEY_QCOW2_EXTENDED_L2, true)
+    val qcow2LazyRefcounts   = pref(KEY_QCOW2_LAZY_REFCOUNTS, false)
     val qemuHighmem          = pref(KEY_QEMU_HIGHMEM, true)
     val qemuVirtioFs         = pref(KEY_QEMU_VIRTIOFS, false)
     val qemuBindCores        = pref(KEY_QEMU_BIND_CORES, "")
@@ -669,6 +679,7 @@ class SettingsRepository @Inject constructor(
     suspend fun setQemuDiskDiscard(value: String)        = set(KEY_QEMU_DISK_DISCARD, value)
     suspend fun setQemuDiskDetectZeroes(value: String)   = set(KEY_QEMU_DISK_DETECT_ZEROES, value)
     suspend fun setQemuIoPoll(value: Boolean)            = set(KEY_QEMU_IO_POLL, value)
+    suspend fun setQemuNvmeInlineIo(value: Boolean)      = set(KEY_QEMU_NVME_INLINE_IO, value)
     suspend fun setQemuTpm2(value: Boolean)              = set(KEY_QEMU_TPM2, value)
     suspend fun setQemuNicModel(value: String)           = set(KEY_QEMU_NIC_MODEL, value)
     suspend fun setQemuVgaModel(value: String)           = set(KEY_QEMU_VGA_MODEL, value)
@@ -683,6 +694,8 @@ class SettingsRepository @Inject constructor(
     internal suspend fun setHengeTieredJit(value: Boolean) = set(KEY_HENGE_TIERED_JIT, value)
     suspend fun setHengeStatsInterval(value: Int)        = set(KEY_HENGE_STATS_INTERVAL, value.coerceIn(0, 60))
     suspend fun setPerfLogAutoStart(value: Boolean)      = set(KEY_PERF_LOG_AUTOSTART, value)
+    suspend fun setQcow2ExtendedL2(value: Boolean)       = set(KEY_QCOW2_EXTENDED_L2, value)
+    suspend fun setQcow2LazyRefcounts(value: Boolean)    = set(KEY_QCOW2_LAZY_REFCOUNTS, value)
     suspend fun setQemuTbSizeMb(value: Int)              = set(KEY_QEMU_TB_SIZE_MB, value)
     suspend fun setQemuHighmem(value: Boolean)           = set(KEY_QEMU_HIGHMEM, value)
     suspend fun setQemuVirtioFs(value: Boolean)          = set(KEY_QEMU_VIRTIOFS, value)
@@ -989,6 +1002,7 @@ class SettingsRepository @Inject constructor(
     suspend fun getQemuDiskDiscardSnapshot()      = qemuDiskDiscard.first()
     suspend fun getQemuDiskDetectZeroesSnapshot() = qemuDiskDetectZeroes.first()
     suspend fun getQemuIoPollSnapshot()           = qemuIoPoll.first()
+    suspend fun getQemuNvmeInlineIoSnapshot()     = qemuNvmeInlineIo.first()
     suspend fun getQemuTpm2Snapshot()             = qemuTpm2.first()
     suspend fun getQemuSoundCardSnapshot()        = qemuSoundCard.first()
     suspend fun getQemuNicModelSnapshot()         = qemuNicModel.first()

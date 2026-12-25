@@ -746,6 +746,7 @@ class QemuEngine @Inject constructor(
             diskDiscard = settingsRepository.getQemuDiskDiscardSnapshot(),
             diskDetectZeroes = settingsRepository.getQemuDiskDetectZeroesSnapshot(),
             ioPollEnabled = settingsRepository.getQemuIoPollSnapshot(),
+            nvmeInlineIo = settingsRepository.getQemuNvmeInlineIoSnapshot(),
             nicModel = settingsRepository.getQemuNicModelSnapshot(),
             vgaModel = settingsRepository.getQemuVgaModelSnapshot(),
             usbController = settingsRepository.getQemuUsbControllerSnapshot(),
@@ -1819,7 +1820,11 @@ class QemuEngine @Inject constructor(
                         // measured 4K random I/O slower than the main loop.
                         // Keep the validated path; the device property remains
                         // available for MSI-X capable guests.
-                        args += "nvme,drive=drive1,serial=qodroid_nvme,bootindex=$diskIndex"
+                        // inline-io (0027): the doorbell write processes the SQ and the
+                        // block completion posts CQEs, each saving a main-loop wakeup.
+                        // Measured 4K QD1 on MEIZU 21: 6 -> 12 MB/s, p99 1636 -> 683 us.
+                        val nvmeInline = if (config.nvmeInlineIo) ",inline-io=on" else ""
+                        args += "nvme,drive=drive1,serial=qodroid_nvme,bootindex=$diskIndex$nvmeInline"
                     }
                     "usb" -> {
                         // USB mass storage for the SYSTEM disk. Windows ARM64's

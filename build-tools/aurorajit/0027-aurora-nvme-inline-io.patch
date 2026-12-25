@@ -1,0 +1,52 @@
+--- a/hw/nvme/ctrl.c
++++ b/hw/nvme/ctrl.c
+@@ -1708,7 +1708,14 @@ static void nvme_enqueue_req_completion(NvmeCQueue *cq, NvmeRequest *req)
+     QTAILQ_REMOVE(&req->sq->out_req_list, req, entry);
+     QTAILQ_INSERT_TAIL(&cq->req_list, req, entry);
+ 
+-    qemu_bh_schedule(cq->bh);
++    /* AuroraVM inline-io: the block completion already runs under the BQL on
++     * the queue's own AioContext, so posting the CQE here saves the main loop
++     * one wakeup per command. The guarded BH stays for the other callers. */
++    if (cq->ctrl->params.inline_io) {
++        nvme_post_cqes(cq);
++    } else {
++        qemu_bh_schedule(cq->bh);
++    }
+ }
+ 
+ static void nvme_process_aers(void *opaque)
+@@ -8916,7 +8923,14 @@ static void nvme_process_db(NvmeCtrl *n, hwaddr addr, int val)
+             stl_le_pci_dma(pci, sq->db_addr, sq->tail, MEMTXATTRS_UNSPECIFIED);
+         }
+ 
+-        qemu_bh_schedule(sq->bh);
++        /* AuroraVM inline-io: the doorbell write runs under the BQL, exactly
++         * where the SQ BH would run, so submit now instead of waking the main
++         * loop for it. QEMU already calls this outside a BH for ioeventfd. */
++        if (n->params.inline_io) {
++            nvme_process_sq(sq);
++        } else {
++            qemu_bh_schedule(sq->bh);
++        }
+     }
+ }
+ 
+@@ -10043,6 +10057,7 @@ static const Property nvme_props[] = {
+     DEFINE_PROP_BOOL("legacy-cmb", NvmeCtrl, params.legacy_cmb, false),
+     DEFINE_PROP_BOOL("ioeventfd", NvmeCtrl, params.ioeventfd, false),
+     DEFINE_PROP_BOOL("dbcs", NvmeCtrl, params.dbcs, true),
++    DEFINE_PROP_BOOL("inline-io", NvmeCtrl, params.inline_io, true),
+     DEFINE_PROP_UINT8("zoned.zasl", NvmeCtrl, params.zasl, 0),
+     DEFINE_PROP_BOOL("zoned.auto_transition", NvmeCtrl,
+                      params.auto_transition_zones, true),
+--- a/hw/nvme/nvme.h
++++ b/hw/nvme/nvme.h
+@@ -575,6 +575,7 @@ typedef struct NvmeParams {
+     bool     legacy_cmb;
+     bool     ioeventfd;
+     bool     dbcs;
++    bool     inline_io;
+     uint16_t  sriov_max_vfs;
+     uint16_t sriov_vq_flexible;
+     uint16_t sriov_vi_flexible;

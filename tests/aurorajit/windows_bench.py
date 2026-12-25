@@ -11,6 +11,7 @@ import hashlib
 import json
 from pathlib import Path
 import queue
+import re
 import shlex
 import struct
 import subprocess
@@ -88,13 +89,39 @@ def fat16_file(image, name):
     return None
 
 
-def main(serial, iothread, trace):
+def cpu_temp(serial):
+    """Hottest CPU zone from thermalservice (shell may read it; /sys is often locked)."""
+    out = subprocess.check_output(
+        [*adb_shell(serial), "dumpsys thermalservice"], timeout=20).decode(errors="replace")
+    temps = [float(m) for m in re.findall(r"mValue=([0-9.]+), mType=0, mName=CPU", out)]
+    return max(temps) if temps else None
+
+
+def adb_shell(serial):
+    return ["adb", "-s", serial, "shell", "-T"]
+
+
+def main(serial, iothread, trace, disk="bench.qcow2", label="bench", nvme_opts="", fmt="qcow2",
+         cool_to=0.0):
     adb = ["adb", "-s", serial]
-    out = ROOT / "build" / "windows" / ("bench-" + time.strftime("%Y%m%d-%H%M%S"))
+    out = ROOT / "build" / "windows" / (label + "-" + time.strftime("%Y%m%d-%H%M%S"))
     out.mkdir(parents=True, exist_ok=True)
     def shell(cmd, timeout=60):
         return subprocess.check_output([*adb, "shell", "-T", cmd],
                                        timeout=timeout).decode(errors="replace").strip()
+
+    # Back-to-back WinPE boots on a passively cooled phone throttle the second
+    # run (measured: 84 s boot cool, 163 s hot, >220 s heat-soaked). Wait for the
+    # big cores to cool below the threshold so runs are comparable.
+    if cool_to > 0:
+        deadline = time.monotonic() + 900
+        while True:
+            temp = cpu_temp(serial)
+            print(f"cpu max temp {temp}", flush=True)
+            if temp is None or temp <= cool_to or time.monotonic() > deadline:
+                break
+            time.sleep(20)
+    print("cpu max temp at start", cpu_temp(serial), flush=True)
 
     apk = shell("pm path " + PKG).splitlines()[0].removeprefix("package:")
     engine = apk.rsplit("/", 1)[0] + "/lib/arm64/libqemu-system-aarch64.so"
@@ -112,7 +139,7 @@ def main(serial, iothread, trace):
          "run-as " + PKG + " sh -c 'base64 -d > " + BENCHDIR + "/diskbench.exe'"],
         input=base64.encodebytes(exe_data), check=True)
     print(shell("run-as " + PKG + " sha256sum " + BENCHDIR + "/diskbench.exe"), flush=True)
-    nvme = "nvme,drive=benchdisk,serial=bench"
+    nvme = "nvme,drive=benchdisk,serial=bench" + ("," + nvme_opts if nvme_opts else "")
     cmd = [engine, "-no-user-config", "-nodefaults", "-M",
            "virt,gic-version=3,its=off,virtualization=off,acpi=on",
            "-accel", "henge", "-cpu", "cortex-a53", "-smp", "2", "-m", "1024",
@@ -127,7 +154,7 @@ def main(serial, iothread, trace):
            "-drive", "if=none,id=benchmedia,format=vvfat,file=fat:win11/bench",
            "-device", "qemu-xhci,id=benchusb",
            "-device", "usb-storage,drive=benchmedia,bus=benchusb.0",
-           "-drive", "if=none,id=benchdisk,format=qcow2,file=win11/bench.qcow2",
+           "-drive", f"if=none,id=benchdisk,format={fmt},file=win11/{disk}",
            *(["-object", "iothread,id=iothread0"] if iothread else []),
            *(["-device", nvme + ",iothread=iothread0"] if iothread
              else ["-device", nvme]),
@@ -206,7 +233,7 @@ def main(serial, iothread, trace):
     imgtool = apk.rsplit("/", 1)[0] + "/lib/arm64/libqemu-img.so"
     # qemu-img dd treats the input as raw unless the format is given, which
     # would read the qcow2 container header instead of guest sector 0.
-    shell(f"run-as {PKG} {imgtool} dd -f qcow2 if=files/win11/bench.qcow2 "
+    shell(f"run-as {PKG} {imgtool} dd -f {fmt} if=files/win11/{disk} "
           f"of=files/win11/bench/result.bin bs=512 count=1")
     result_raw = subprocess.check_output(
         [*adb, "exec-out", "run-as", PKG, "cat", "files/win11/bench/result.bin"], timeout=30)
@@ -224,5 +251,14 @@ if __name__ == "__main__":
                    help="attach the benchmark NVMe disk to a dedicated iothread")
     p.add_argument("--trace", action="store_true",
                    help="enable pci_nvme* QEMU trace events in qemu.err")
+    p.add_argument("--disk", default="bench.qcow2",
+                   help="test disk under files/win11 (created beforehand with libqemu-img.so)")
+    p.add_argument("--label", default="bench", help="prefix of the output directory")
+    p.add_argument("--nvme-opts", default="",
+                   help="extra nvme device options, e.g. inline-io=off for the A/B control")
+    p.add_argument("--format", default="qcow2", help="test image format: qcow2 or raw")
+    p.add_argument("--cool-to", type=float, default=0.0,
+                   help="wait until the hottest CPU zone is at or below this (C) before booting")
     args = p.parse_args()
-    main(args.serial, args.iothread, args.trace)
+    main(args.serial, args.iothread, args.trace, args.disk, args.label, args.nvme_opts, args.format,
+         args.cool_to)

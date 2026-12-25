@@ -91,6 +91,7 @@
     <string name="home_login_no_session">No running Linux shell yet. Start the VM and open the Terminal tab first.</string>
     <string name="home_login_failed">Still not logged in after 60 s. Usually the root password was changed with passwd inside Linux; the login prompt may also never have appeared — check the Terminal page.</string>
     <string name="restart">Restart</string>
+    <string name="home_restart_confirm">Stop the VM and start it again? The stop ends QEMU without telling the guest, so anything unsaved inside it is lost.</string>
     <string name="home_power_off">Shut down</string>
     <string name="home_power_off_confirm">Send the ACPI power-button signal to the guest? It then shuts down normally. Windows needs When I press the power button set to Shut down in its power plan.</string>
     <string name="home_power_off_sent">Shutdown signal sent</string>
@@ -1006,6 +1007,8 @@
     <string name="qemu_disk_detect_zeroes">Detect zeroes</string>
     <string name="qemu_io_poll">Low-latency I/O (polling)</string>
     <string name="qemu_tpm2">TPM 2.0 device</string>
+    <string name="qemu_qcow2_extended_l2">QCOW2 sub-cluster allocation (new images)</string>
+    <string name="qemu_qcow2_lazy_refcounts">QCOW2 lazy refcounts (new images)</string>
     <string name="qemu_nic_model">NIC model</string>
     <string name="qemu_dns">Guest DNS</string>
     <string name="qemu_dns_auto">system default</string>

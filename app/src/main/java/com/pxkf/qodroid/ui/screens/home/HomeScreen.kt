@@ -29,6 +29,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.MonitorHeart
 import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Warning
@@ -152,6 +153,7 @@ fun HomeScreen(
     // the destructive one can say plainly that it equals pulling the cord.
     var showPowerOffConfirm by remember { mutableStateOf(false) }
     var showForceStopConfirm by remember { mutableStateOf(false) }
+    var showRestartConfirm by remember { mutableStateOf(false) }
     var powerOffMessage by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
     // Battery temperature: live, so the readout tracks heat while the VM runs (a single
@@ -350,6 +352,28 @@ fun HomeScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showForceStopConfirm = false }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            },
+        )
+    }
+
+    // Restart is a hard stop followed by a start: an accidental tap costs a guest
+    // reboot and unsaved work, so it gets the same confirmation as the other power actions.
+    if (showRestartConfirm) {
+        AlertDialog(
+            onDismissRequest = { showRestartConfirm = false },
+            icon  = { Icon(Icons.Default.Refresh, contentDescription = null) },
+            title = { Text(stringResource(R.string.restart)) },
+            text  = { Text(stringResource(R.string.home_restart_confirm)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    showRestartConfirm = false
+                    viewModel.restartVm()
+                }) { Text(stringResource(R.string.ok)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRestartConfirm = false }) {
                     Text(stringResource(R.string.cancel))
                 }
             },
@@ -558,7 +582,7 @@ fun HomeScreen(
                             onStart = tempGatedStart,
                             onStop = { showForceStopConfirm = true },
                             onPowerOff = { showPowerOffConfirm = true },
-                            onRestart = { viewModel.restartVm() },
+                            onRestart = { showRestartConfirm = true },
                             onOpenTerminal = onNavigateToTerminal,
                             onOpenX11 = onNavigateToX11,
                             onBackup = onNavigateToDisk,
@@ -710,7 +734,7 @@ fun HomeScreen(
                         onStart = tempGatedStart,
                         onStop = { showForceStopConfirm = true },
                         onPowerOff = { showPowerOffConfirm = true },
-                        onRestart = { viewModel.restartVm() },
+                        onRestart = { showRestartConfirm = true },
                         onOpenTerminal = onNavigateToTerminal,
                         onOpenX11 = onNavigateToX11,
                         onBackup = onNavigateToDisk,
@@ -1334,25 +1358,17 @@ private fun HomeActionButtons(
                     onClick = if (isWindowsMode) onOpenX11 else onOpenTerminal,
                 )
                 Spacer(Modifier.height(PodroidTokens.Spacing.SM))
-                // Force stop gets its own full-width row directly under the terminal
-                // entry so it is never visually paired with the graceful restart /
-                // power-off paths — it equals pulling the cord.
-                PodroidDestructiveButton(
-                    text = stringResource(R.string.home_force_stop),
-                    onClick = onStop,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Spacer(Modifier.height(PodroidTokens.Spacing.SM))
                 HomeQuickActions(onBackup = onBackup, onStatus = onStatus)
                 Spacer(Modifier.height(PodroidTokens.Spacing.SM))
-                // Graceful ACPI shutdown first: it is the path that lets the
-                // guest shut down cleanly, and it is the only shutdown Windows
-                // can reach — that guest has no X11 session, so the floating
-                // menu that used to own this call never appears there. Shutdown
-                // and restart are a matched pair, so they share one row.
+                // Every action with consequences sits together at the bottom, one
+                // row away from the primary button and the quick links, and each
+                // one asks for confirmation: an accidental tap here costs a
+                // guest reboot and unsaved work. Shutdown is the ACPI power
+                // button (the only clean shutdown Windows can reach); restart is
+                // a hard stop followed by a start; force stop pulls the cord.
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(PodroidTokens.Spacing.MD),
+                    horizontalArrangement = Arrangement.spacedBy(PodroidTokens.Spacing.SM),
                 ) {
                     PodroidGhostButton(
                         text = stringResource(R.string.home_power_off),
@@ -1362,6 +1378,11 @@ private fun HomeActionButtons(
                     PodroidGhostButton(
                         text = stringResource(R.string.restart),
                         onClick = onRestart,
+                        modifier = Modifier.weight(1f),
+                    )
+                    PodroidDestructiveButton(
+                        text = stringResource(R.string.home_force_stop),
+                        onClick = onStop,
                         modifier = Modifier.weight(1f),
                     )
                 }

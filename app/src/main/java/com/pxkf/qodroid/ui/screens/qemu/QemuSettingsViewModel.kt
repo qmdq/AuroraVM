@@ -98,6 +98,10 @@ class QemuSettingsViewModel @Inject constructor(
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
     val tpm2: StateFlow<Boolean> = settingsRepository.qemuTpm2
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+    val qcow2ExtendedL2: StateFlow<Boolean> = settingsRepository.qcow2ExtendedL2
+        .stateIn(viewModelScope, SharingStarted.Eagerly, true)
+    val qcow2LazyRefcounts: StateFlow<Boolean> = settingsRepository.qcow2LazyRefcounts
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
     val ramMb: StateFlow<Int> = settingsRepository.vmRamMb
         .stateIn(viewModelScope, SharingStarted.Eagerly, 512)
     val bindCores: StateFlow<String> = settingsRepository.qemuBindCores
@@ -131,6 +135,8 @@ class QemuSettingsViewModel @Inject constructor(
     fun setHighmem(v: Boolean) = viewModelScope.launch { settingsRepository.setQemuHighmem(v) }
     fun setIoPoll(v: Boolean) = viewModelScope.launch { settingsRepository.setQemuIoPoll(v) }
     fun setTpm2(v: Boolean) = viewModelScope.launch { settingsRepository.setQemuTpm2(v) }
+    fun setQcow2ExtendedL2(v: Boolean) = viewModelScope.launch { settingsRepository.setQcow2ExtendedL2(v) }
+    fun setQcow2LazyRefcounts(v: Boolean) = viewModelScope.launch { settingsRepository.setQcow2LazyRefcounts(v) }
     fun setSoundCard(v: String) = viewModelScope.launch { settingsRepository.setQemuSoundCard(v) }
     fun setBindCores(v: String) = viewModelScope.launch { settingsRepository.setQemuBindCores(v) }
 }

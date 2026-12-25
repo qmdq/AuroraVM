@@ -240,7 +240,11 @@ class HomeViewModel @Inject constructor(
                             }
                             file.absolutePath
                         }
-                        ImageFormat.QCOW2 -> Qcow2Creator.create(path, sizeGb)
+                        ImageFormat.QCOW2 -> Qcow2Creator.create(
+                            path, sizeGb,
+                            extendedL2 = settingsRepository.qcow2ExtendedL2.first(),
+                            lazyRefcounts = settingsRepository.qcow2LazyRefcounts.first(),
+                        )
                     }
                     created
                 }

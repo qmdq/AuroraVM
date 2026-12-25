@@ -92,6 +92,8 @@ fun QemuSettingsScreen(
     val highmem by viewModel.highmem.collectAsStateWithLifecycle()
     val ioPoll by viewModel.ioPoll.collectAsStateWithLifecycle()
     val tpm2 by viewModel.tpm2.collectAsStateWithLifecycle()
+    val qcow2ExtendedL2 by viewModel.qcow2ExtendedL2.collectAsStateWithLifecycle()
+    val qcow2LazyRefcounts by viewModel.qcow2LazyRefcounts.collectAsStateWithLifecycle()
     val qemuDns by viewModel.qemuDns.collectAsStateWithLifecycle()
     val qemuTimeSync by viewModel.qemuTimeSync.collectAsStateWithLifecycle()
     val ramMb by viewModel.ramMb.collectAsStateWithLifecycle()
@@ -311,6 +313,20 @@ fun QemuSettingsScreen(
                     label = stringResource(R.string.qemu_io_poll),
                     checked = ioPoll,
                     onChange = viewModel::setIoPoll,
+                )
+            }
+            item {
+                ToggleRow(
+                    label = stringResource(R.string.qemu_qcow2_extended_l2),
+                    checked = qcow2ExtendedL2,
+                    onChange = viewModel::setQcow2ExtendedL2,
+                )
+            }
+            item {
+                ToggleRow(
+                    label = stringResource(R.string.qemu_qcow2_lazy_refcounts),
+                    checked = qcow2LazyRefcounts,
+                    onChange = viewModel::setQcow2LazyRefcounts,
                 )
             }
             if (vmArch == VmArch.ARM64 && vmMode == VmMode.WINDOWS) {
