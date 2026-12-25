@@ -21,6 +21,13 @@ val podroidQemuVersionAarch64 =
 val podroidQemuVersionX8664 =
     providers.gradleProperty("podroidQemuVersionX8664").getOrElse(podroidQemuVersion)
 
+// Release channel of this branch (see docs/RELEASE_CHANNELS.md). "test" carries
+// engine patches that are not promoted to the stable branch yet; auroraEngineRev
+// is the highest patch enabled in build-tools/prepare-aurora-native.py.
+val auroraChannel = "test"
+val auroraEngineRev = "0024"
+val auroraVersionSuffix = if (auroraChannel == "test") "-r$auroraEngineRev-Test" else ""
+
 android {
     namespace = "com.pxkf.qodroid"
     ndkVersion = providers.gradleProperty("auroraNdk").getOrElse("27.3.13750724")
@@ -91,7 +98,7 @@ android {
         debug {
             if (providers.gradleProperty("auroraLab").orNull == "true") {
                 applicationIdSuffix = ".aurorajit"
-                versionNameSuffix = "-AuroraJIT"
+                versionNameSuffix = "-AuroraJIT" + auroraVersionSuffix
                 packaging.jniLibs.keepDebugSymbols += "**/libqemu-system-aarch64.so"
             }
             isDebuggable = true
