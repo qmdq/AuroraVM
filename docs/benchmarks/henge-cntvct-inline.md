@@ -69,3 +69,27 @@ post 的完整回归（QEMU 用户态）全部通过：
 - APK 内引擎哈希与上表一致，已安装到 `com.pxkf.qodroid.aurorajit`。
 - 同一 APK 还包含 TPM 2.0 开关（QEMU 设置页“TPM 2.0 设备”）。
 - 按要求，最终引擎的验证在 PC（QEMU 用户态）完成，安装后未再跑真机测试。
+
+## 已撤销（2026-12-26，真机复现）
+
+真机 WinPE 固件启动把问题暴露出来了：含本补丁的引擎在 "Start boot option"
+停住，`cpu0 take: delivered=0`，一个定时器中断都没有；同一棵树去掉本补丁
+（`4f1bb629`）63 秒进 WinPE。两次构建的补丁集逐字节比对，唯一差别就是本补丁。
+
+根因是时基。Android 上 commpage shim 全零，旧代码读到的 `type == 0`，所以
+CNTVCT 一直由 helper 回答：`hv_guest_ticks(m) - m->timer_epoch - cntvoff`，
+也就是从零起算、按 `timer_scale` 换算到客户机 CNTFRQ 域的值。本补丁内联后
+返回的是未减 epoch 的宿主 24 MHz 计数（手机上约 1.4e11 tick）。固件用
+CNTVCT 推算 CVAL 写进去，比引擎定时器比较用的纪元后时基大 1.4e11，
+中断永远不会到。Linux 的无盘 PID1 和上面的 bench 都没有定时器依赖，
+所以当时没看出来。
+
+PC 回归漏掉的另一个原因：`counter` 用例只检查了单调性，且 bench 的
+`timer_epoch` 为 0。现在用例先设置 `timer_epoch`，再要求读数落在
+`hv_guest_ticks - epoch` 的区间内；含本补丁的引擎在手机原生 bench 上
+稳定返回 41。
+
+收益方面，CNTVCT 读只有每秒几千次，helper 开销可以忽略，不值得为此冒
+时基错误的风险。补丁文件已从 `build-tools/aurorajit/` 移除；要做内联，
+必须在线路里减去运行期的 `timer_epoch` 与 `cntvoff` 并应用 `timer_scale`，
+再过一遍加强后的 `counter` 用例。

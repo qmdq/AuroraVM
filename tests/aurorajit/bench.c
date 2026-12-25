@@ -276,12 +276,17 @@ int main(int argc, char **argv) {
     if (counter) {
         m->stats_interval = 1;
         cpu->el = 1; /* the kernel's CNTVCT reads are EL1: exercise the inline path */
+        /* QEMU starts the guest's counter near zero: the helper subtracts this
+           epoch, and so must any inline read. Without it the test only proved
+           monotonicity, and an un-epoched inline read passed while the guest's
+           timer never fired (0023). */
+        m->timer_epoch = hv_guest_ticks(m);
         uint64_t prev = 0, first = 0, last = 0;
         for (uint64_t i = 0; i < n; i++) {
-            uint64_t before = hv_guest_ticks(m);
+            uint64_t before = hv_guest_ticks(m) - m->timer_epoch;
             cpu->pc = CODE; cpu->x[30] = STOP;
             int rc = hv_run(cpu);
-            uint64_t after = hv_guest_ticks(m);
+            uint64_t after = hv_guest_ticks(m) - m->timer_epoch;
             uint64_t value = cpu->x[0];
             if (rc != HV_EXIT_HALT || cpu->pc != STOP) return 40;
             if (value < before || value > after) return 41;
