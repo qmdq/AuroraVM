@@ -25,7 +25,7 @@ val podroidQemuVersionX8664 =
 // engine patches that are not promoted to the stable branch yet; auroraEngineRev
 // is the highest patch enabled in build-tools/prepare-aurora-native.py.
 val auroraChannel = "test"
-val auroraEngineRev = "0026"
+val auroraEngineRev = "0028"
 val auroraVersionSuffix = if (auroraChannel == "test") "-r$auroraEngineRev-Test" else ""
 
 android {

@@ -1,0 +1,107 @@
+--- a/hw/nvme/ctrl.c
++++ b/hw/nvme/ctrl.c
+@@ -215,6 +215,7 @@
+ #include "migration/qemu-file-types.h"
+ #include "migration/vmstate.h"
+ #include "qemu/aio-wait.h"
++#include "qemu/timer.h"
+ 
+ #include "nvme.h"
+ #include "dif.h"
+@@ -1641,6 +1642,18 @@ static void nvme_post_cqes(void *opaque)
+             break;
+         }
+ 
++        /* How long the command took end to end: the device and block layer
++           (dev_us), and the extra wait for this completion-queue BH (the
++           rest of post_us). Both only when the trace event is enabled. */
++        if (trace_event_get_state(TRACE_PCI_NVME_IO_LATENCY) && req->submit_ns) {
++            uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++
++            trace_pci_nvme_io_latency(cq->cqid, req->cmd.opcode,
++                                      req->complete_ns ? req->complete_ns - req->submit_ns : 0,
++                                      now - req->submit_ns);
++            req->submit_ns = 0;
++        }
++
+         QTAILQ_REMOVE(&cq->req_list, req, entry);
+ 
+         nvme_inc_cq_tail(cq);
+@@ -1697,6 +1710,9 @@ static void nvme_enqueue_req_completion(NvmeCQueue *cq, NvmeRequest *req)
+                                           le32_to_cpu(req->cqe.result),
+                                           le32_to_cpu(req->cqe.dw1),
+                                           req->status);
++    if (trace_event_get_state(TRACE_PCI_NVME_IO_LATENCY)) {
++        req->complete_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++    }
+ 
+     if (req->status) {
+         trace_pci_nvme_err_req_status(nvme_cid(req), nvme_nsid(req->ns),
+@@ -8126,6 +8142,15 @@ static void nvme_process_sq(void *opaque)
+     NvmeCtrl *n = sq->ctrl;
+     NvmeCQueue *cq = n->cq[sq->cqid];
+ 
++    /* The SQ doorbell write schedules this BH: the wait is the main loop (or
++       iothread) waking and taking the BQL. Only the first processing after a
++       doorbell is measured; later runs are re-scheduled by completions. */
++    if (sq->doorbell_ns) {
++        trace_pci_nvme_sq_latency(sq->sqid,
++                                  (qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - sq->doorbell_ns) / 1000);
++        sq->doorbell_ns = 0;
++    }
++
+     uint16_t status;
+     hwaddr addr;
+     NvmeCmd cmd;
+@@ -8187,6 +8212,9 @@ static void nvme_process_sq(void *opaque)
+         req->cqe.sq_id = cpu_to_le16(sq->sqid);
+         req->cqe.cid = cmd.cid;
+         memcpy(&req->cmd, &cmd, sizeof(NvmeCmd));
++        if (trace_event_get_state(TRACE_PCI_NVME_IO_LATENCY)) {
++            req->submit_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++        }
+ 
+         if (sq->sqid && atomic) {
+             req->atomic_write = cmd_is_atomic;
+@@ -8897,6 +8925,9 @@ static void nvme_process_db(NvmeCtrl *n, hwaddr addr, int val)
+         }
+ 
+         trace_pci_nvme_mmio_doorbell_sq(sq->sqid, new_tail);
++        if (trace_event_get_state(TRACE_PCI_NVME_SQ_LATENCY)) {
++            sq->doorbell_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++        }
+ 
+         qatomic_set(&sq->tail, new_tail);
+         if (!qid && n->dbbuf_enabled) {
+--- a/hw/nvme/nvme.h
++++ b/hw/nvme/nvme.h
+@@ -450,6 +450,10 @@ typedef struct NvmeRequest {
+     BlockAcctCookie         acct;
+     NvmeSg                  sg;
+     bool                    atomic_write;
++    /* --trace pci_nvme_io_latency only: when the SQ processing took the
++       command and when its completion was queued; 0 when not tracing. */
++    uint64_t                submit_ns;
++    uint64_t                complete_ns;
+     QTAILQ_ENTRY(NvmeRequest)entry;
+     /*
+      * If you add a new field here, please make sure to update
+@@ -524,6 +528,7 @@ typedef struct NvmeSQueue {
+     AioContext  *bh_ctx;    /* context that runs bh (main loop or iothread) */
+     EventNotifier notifier;
+     bool        ioeventfd_enabled;
++    uint64_t    doorbell_ns; /* --trace pci_nvme_sq_latency only: last SQ doorbell write */
+     NvmeRequest *io_req;
+     QTAILQ_HEAD(, NvmeRequest) req_list;
+     QTAILQ_HEAD(, NvmeRequest) out_req_list;
+--- a/hw/nvme/trace-events
++++ b/hw/nvme/trace-events
+@@ -25,6 +25,8 @@ pci_nvme_format_set(uint32_t nsid, uint8_t lbaf, uint8_t mset, uint8_t pi, uint8
+ pci_nvme_read(uint16_t cid, uint32_t nsid, uint32_t nlb, uint64_t count, uint64_t lba) "cid %"PRIu16" nsid %"PRIu32" nlb %"PRIu32" count %"PRIu64" lba 0x%"PRIx64""
+ pci_nvme_write(uint16_t cid, const char *verb, uint32_t nsid, uint32_t nlb, uint64_t count, uint64_t lba) "cid %"PRIu16" opname '%s' nsid %"PRIu32" nlb %"PRIu32" count %"PRIu64" lba 0x%"PRIx64""
+ pci_nvme_rw_cb(uint16_t cid, const char *blkname) "cid %"PRIu16" blk '%s'"
++pci_nvme_sq_latency(uint16_t sqid, uint64_t usec) "sqid %"PRIu16" doorbell->process %"PRIu64" us"
++pci_nvme_io_latency(uint16_t cqid, uint8_t opcode, uint64_t dev_us, uint64_t post_us) "cqid %"PRIu16" opcode 0x%"PRIx8" submit->complete %"PRIu64" us, submit->cqe %"PRIu64" us"
+ pci_nvme_misc_cb(uint16_t cid) "cid %"PRIu16""
+ pci_nvme_dif_rw(uint8_t pract, uint8_t prinfo) "pract 0x%"PRIx8" prinfo 0x%"PRIx8""
+ pci_nvme_dif_rw_cb(uint16_t cid, const char *blkname) "cid %"PRIu16" blk '%s'"
