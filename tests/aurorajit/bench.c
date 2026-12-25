@@ -237,6 +237,7 @@ int main(int argc, char **argv) {
     int kicks=!strcmp(mode,"kicks");
     int counter=!strcmp(mode,"counter");
     int tpidr=!strcmp(mode,"tpidr");
+    int chase=!strcmp(mode,"chase"); /* the memory fixture over a random permutation */
     if (kicks) mode="compute";
     int profile = argc>3 && !strcmp(argv[3],"profile");
     int stats = argc>3 && !strcmp(argv[3],"stats");
@@ -244,22 +245,40 @@ int main(int argc, char **argv) {
     int count=smp&&argc>3?atoi(argv[3]):2;
     int pair=!strcmp(mode,"pair-boundary"),vec=!strcmp(mode,"vec-boundary"),pageend=!strcmp(mode,"pageend"),narrow=!strcmp(mode,"narrow"),narrow_boundary=!strcmp(mode,"narrow-boundary");
     int mem = !strcmp(mode,"memory")||!strcmp(mode,"smp-memory"), straight = !strcmp(mode,"straight"), boundary = !strcmp(mode,"boundary")||validate||pair||vec||narrow_boundary;
-    if ((!mem && !straight && !boundary && !smp && !pageend && !narrow && !counter && !tpidr && strcmp(mode,"compute")) || !n || n>1000000000 || (boundary && n>100000) || (smp&&(count<2||count>8||count>HV_MAX_CPUS))) return 2;
-    Fixture fn = counter ? aurora_counter : tpidr ? aurora_tpidr : narrow||narrow_boundary ? aurora_narrow : mem ? aurora_memory : straight ? aurora_straight : pair ? aurora_pairload : vec ? aurora_vec_load : boundary ? aurora_load : pageend ? aurora_pageend : aurora_compute;
-    const unsigned char *end = counter ? aurora_counter_end : tpidr ? aurora_tpidr_end : narrow||narrow_boundary ? aurora_narrow_end : mem ? aurora_memory_end : straight ? aurora_straight_end : pair ? aurora_pairload_end : vec ? aurora_vec_load_end : boundary ? aurora_load_end : pageend ? aurora_pageend_end : aurora_compute_end;
+    int memlike = mem || chase;
+    if ((!memlike && !straight && !boundary && !smp && !pageend && !narrow && !counter && !tpidr && strcmp(mode,"compute")) || !n || n>1000000000 || (boundary && n>100000) || (smp&&(count<2||count>8||count>HV_MAX_CPUS))) return 2;
+    Fixture fn = counter ? aurora_counter : tpidr ? aurora_tpidr : narrow||narrow_boundary ? aurora_narrow : memlike ? aurora_memory : straight ? aurora_straight : pair ? aurora_pairload : vec ? aurora_vec_load : boundary ? aurora_load : pageend ? aurora_pageend : aurora_compute;
+    const unsigned char *end = counter ? aurora_counter_end : tpidr ? aurora_tpidr_end : narrow||narrow_boundary ? aurora_narrow_end : memlike ? aurora_memory_end : straight ? aurora_straight_end : pair ? aurora_pairload_end : vec ? aurora_vec_load_end : boundary ? aurora_load_end : pageend ? aurora_pageend_end : aurora_compute_end;
     size_t bytes = (uintptr_t)end-(uintptr_t)fn;
+    /* HV_BENCH_DATA_KB sizes the data RAM: 64 KB by default, hundreds of MB
+       to expose host TLB and huge-page effects on guest memory access. */
+    size_t data_bytes = DATA_BYTES;
+    const char *data_kb = getenv("HV_BENCH_DATA_KB");
+    if (data_kb) data_bytes = (size_t)strtoull(data_kb, NULL, 10) << 10;
     HvMachine *m=calloc(1,sizeof *m);
     HvCpu *cpu=calloc(1,sizeof *cpu);
     unsigned char *code=mmap(NULL,4096,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
-    uint64_t *data=mmap(NULL,DATA_BYTES,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
-    if (!m || !cpu || code==MAP_FAILED || data==MAP_FAILED || bytes>4096) return 3;
+    uint64_t *data=mmap(NULL,data_bytes,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    if (!m || !cpu || code==MAP_FAILED || data==MAP_FAILED || bytes>4096 || data_bytes < 8192 || data_bytes % 8) return 3;
     memcpy(code,(const void *)(uintptr_t)fn,bytes);
-    for(size_t i=0;i<DATA_BYTES/8;i++) data[i]=(i+1)%(DATA_BYTES/8);
+    const size_t nwords = data_bytes / 8;
+    if (chase) {
+        /* A random permutation: every load lands anywhere in the region. */
+        for (size_t i = 0; i < nwords; i++) data[i] = i;
+        uint64_t r = 0x9e3779b97f4a7c15ull;
+        for (size_t i = nwords - 1; i > 0; i--) {
+            r ^= r << 13; r ^= r >> 7; r ^= r << 17;
+            size_t j = (size_t)(r % (i + 1));
+            uint64_t t = data[i]; data[i] = data[j]; data[j] = t;
+        }
+    } else {
+        for (size_t i = 0; i < nwords; i++) data[i] = (i + 1) % nwords;
+    }
     /* Neither variant may allocate an RWX mapping. */
     setenv("HV_JIT_SPLIT","1",1);
     unsetenv("HV_FM_WIN"); /* never bypass the validated TLB even if inherited */
     if (hv_machine_init(m,16*1024*1024) || !m->jit.rw_diff ||
-        hv_machine_add_ram(m,CODE,4096,code,0) || hv_machine_add_ram(m,DATA,DATA_BYTES,data,0)) return 4;
+        hv_machine_add_ram(m,CODE,4096,code,0) || hv_machine_add_ram(m,DATA,data_bytes,data,0)) return 4;
     hv_cpu_reset_index(cpu,m,0);
     if(vec) {
         /* Test unaligned vector data in Normal memory. MMU-off Device faults
@@ -321,8 +340,8 @@ int main(int argc, char **argv) {
     if(smp) return validate_smp(m,cpu,fn,data,n,mem,count);
     /* Give the final four bytes a nonzero value, distinct from the next page. */
     if(narrow) { uint32_t value=0x12345678; memcpy((unsigned char *)data+4092,&value,4); }
-    uint64_t seed=UINT64_C(0x123456789abcdef), arg0=narrow?(uintptr_t)data+4092:pageend?(uintptr_t)data+4088:mem?(uintptr_t)data:seed;
-    uint64_t arg2=mem?DATA_BYTES/8-3:0;
+    uint64_t seed=UINT64_C(0x123456789abcdef), arg0=narrow?(uintptr_t)data+4092:pageend?(uintptr_t)data+4088:memlike?(uintptr_t)data:seed;
+    uint64_t arg2=memlike?nwords-3:0;
     uint64_t total=0, result=0, expected=0;
     uint64_t repeats = straight||boundary?n:1;
     /* Native oracle and exact same instruction stream, not a C optimizer comparison. */
@@ -333,7 +352,7 @@ int main(int argc, char **argv) {
     }
     uint64_t native_ns=now_ns()-t0;
     expected=total;
-    if ((!mem && !straight && !boundary && !pageend && !narrow && result!=reference(seed,n)) || (mem && result!=(arg2+n)%(DATA_BYTES/8)) || (pageend&&result!=data[511]*n) || (narrow&&result!=UINT64_C(0x12345678)*n)) return 5;
+    if ((!memlike && !straight && !boundary && !pageend && !narrow && result!=reference(seed,n)) || (mem && !chase && result!=(arg2+n)%nwords) || (pageend&&result!=data[511]*n) || (narrow&&result!=UINT64_C(0x12345678)*n)) return 5;
     total=0;
     jit_lo=(uintptr_t)m->jit.base;
     jit_hi=jit_lo+m->jit.capacity*4;
@@ -342,7 +361,7 @@ int main(int argc, char **argv) {
     for (uint64_t i=0;i<repeats;i++) {
         size_t off=4096-16+(i%32)+4096*((i/32)%14);
         cpu->pc=CODE; cpu->x[30]=STOP;
-        cpu->x[0]=boundary?DATA+off:narrow?DATA+4092:pageend?DATA+4088:mem?DATA:straight?seed+i:seed; cpu->x[1]=narrow_boundary?1:n; cpu->x[2]=arg2;
+        cpu->x[0]=boundary?DATA+off:narrow?DATA+4092:pageend?DATA+4088:memlike?DATA:straight?seed+i:seed; cpu->x[1]=narrow_boundary?1:n; cpu->x[2]=arg2;
         int rc=hv_run(cpu);
         if (rc!=HV_EXIT_HALT || cpu->pc!=STOP) {fprintf(stderr,"guest exit %d pc=%"PRIx64"\n",rc,cpu->pc);return 7;}
         if (boundary) { uint64_t oracle=0,hi; memcpy(&oracle,(unsigned char *)data+off,narrow_boundary?4:8); if(pair||vec) {memcpy(&hi,(unsigned char *)data+off+8,8);oracle^=hi;} if(cpu->x[0]!=oracle) return 10; }
@@ -351,7 +370,10 @@ int main(int argc, char **argv) {
     uint64_t guest_ns=now_ns()-t0;
     if (profile && sampler(0)) return 8;
     if (total!=expected) {fprintf(stderr,"differential mismatch: %"PRIu64" != %"PRIu64"\n",total,expected);return 9;}
-    printf("{\"mode\":\"%s\",\"iterations\":%"PRIu64",\"native_ns\":%"PRIu64",\"guest_ns\":%"PRIu64",\"guest_insns\":%"PRIu64",\"translations\":%"PRIu64",\"translated_insns\":%"PRIu64",\"inline_words\":%"PRIu64",\"memory_translated\":%"PRIu64",\"memory_inline_words\":%"PRIu64",\"refill_calls\":%"PRIu64",\"memory_helpers\":%"PRIu64",\"arena_words\":%zu,\"samples\":%d,\"split\":true,\"correct\":true}\n",mode,n,native_ns,guest_ns,boundary?n*(narrow_boundary?7:vec?5:pair?3:2):(pageend||narrow)?n*4+3:straight?n*4:mem?n*3+2:n*5+3,m->stats.translations,m->stats.translated_insns,m->stats.words_inline,m->stats.kind_insns[HV_INSN_MEMORY],m->stats.kind_words[HV_INSN_MEMORY],m->stats.refill_calls,m->stats.helper[1],m->jit.used,nsamples);
+    uint64_t rss_kb = 0, huge_kb = 0, minflt = 0, majflt = 0;
+    hv_host_mem_stats(&rss_kb, &huge_kb, &minflt, &majflt);
+    printf("{\"host_mem\":{\"rss_mb\":%.1f,\"anon_huge_mb\":%.1f,\"minflt\":%"PRIu64",\"majflt\":%"PRIu64"}}\n", rss_kb / 1024.0, huge_kb / 1024.0, minflt, majflt);
+    printf("{\"mode\":\"%s\",\"iterations\":%"PRIu64",\"data_kb\":%zu,\"native_ns\":%"PRIu64",\"guest_ns\":%"PRIu64",\"guest_insns\":%"PRIu64",\"translations\":%"PRIu64",\"translated_insns\":%"PRIu64",\"inline_words\":%"PRIu64",\"memory_translated\":%"PRIu64",\"memory_inline_words\":%"PRIu64",\"refill_calls\":%"PRIu64",\"memory_helpers\":%"PRIu64",\"arena_words\":%zu,\"samples\":%d,\"split\":true,\"correct\":true}\n",mode,n,data_bytes>>10,native_ns,guest_ns,boundary?n*(narrow_boundary?7:vec?5:pair?3:2):(pageend||narrow)?n*4+3:straight?n*4:memlike?n*3+2:n*5+3,m->stats.translations,m->stats.translated_insns,m->stats.words_inline,m->stats.kind_insns[HV_INSN_MEMORY],m->stats.kind_words[HV_INSN_MEMORY],m->stats.refill_calls,m->stats.helper[1],m->jit.used,nsamples);
     for (int i=0;i<nsamples;i++) {
         uintptr_t p=samples[i], jit=(uintptr_t)m->jit.base;
         Dl_info di;

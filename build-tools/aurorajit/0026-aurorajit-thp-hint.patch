@@ -1,0 +1,132 @@
+--- a/accel/henge/engine/compat/plat_linux.c
++++ b/accel/henge/engine/compat/plat_linux.c
+@@ -6,6 +6,8 @@
+ #include <time.h>     /* clock_gettime: 启动自校准 */
+ #include <unistd.h>   /* usleep: 启动自校准 */
+ #include <sys/mman.h>
++#include <fcntl.h>
++#include <string.h>
+ 
+ #include "TargetConditionals.h"
+ 
+@@ -130,6 +132,59 @@ uint64_t hv_host_ticks_24mhz(void) {
+ 
+ uint64_t hv_host_cntfrq(void) { return host_cntfrq; }
+ 
++/* Bionic does not export MADV_HUGEPAGE, so QEMU's own madvise on the RAM
++   block is a silent no-op on Android. The kernel still knows the value; an
++   EINVAL (no THP, or a range that cannot use it) just leaves the region as it
++   is. HV_NO_THP=1 disables the hint for A/B. */
++#ifndef MADV_HUGEPAGE
++#define MADV_HUGEPAGE 14
++#endif
++void hv_ram_thp_hint(void *host, uint64_t size) {
++    static int disabled = -1;
++    if (disabled < 0) disabled = getenv("HV_NO_THP") != NULL;
++    if (disabled || !host || size < (2ull << 20)) return;
++    (void)madvise(host, size, MADV_HUGEPAGE);
++}
++
++static uint64_t proc_kb(const char *path, const char *key) {
++    FILE *f = fopen(path, "r");
++    if (!f) return 0;
++    char line[128];
++    uint64_t v = 0;
++    while (fgets(line, sizeof line, f)) {
++        if (!strncmp(line, key, strlen(key))) {
++            v = strtoull(line + strlen(key), NULL, 10);
++            break;
++        }
++    }
++    fclose(f);
++    return v;
++}
++
++int hv_host_mem_stats(uint64_t *rss_kb, uint64_t *anonhuge_kb, uint64_t *minflt, uint64_t *majflt) {
++    *rss_kb = proc_kb("/proc/self/smaps_rollup", "Rss:");
++    *anonhuge_kb = proc_kb("/proc/self/smaps_rollup", "AnonHugePages:");
++    *minflt = *majflt = 0;
++    FILE *f = fopen("/proc/self/stat", "r");
++    if (f) {
++        char buf[1024];
++        size_t n = fread(buf, 1, sizeof buf - 1, f);
++        fclose(f);
++        buf[n] = 0;
++        /* The comm field can hold spaces: count from the ')' before field 3. */
++        char *p = strrchr(buf, ')');
++        if (p) {
++            char *save = NULL;
++            char *tok = strtok_r(p + 1, " ", &save); /* field 3: state */
++            for (unsigned field = 3; tok && field <= 12; field++, tok = strtok_r(NULL, " ", &save)) {
++                if (field == 10) *minflt = strtoull(tok, NULL, 10);
++                if (field == 12) *majflt = strtoull(tok, NULL, 10);
++            }
++        }
++    }
++    return 0;
++}
++
+ void sys_icache_invalidate(void *start, size_t len) {
+     __builtin___clear_cache((char *)start, (char *)start + len);
+ }
+--- a/accel/henge/engine/core/dispatch.c
++++ b/accel/henge/engine/core/dispatch.c
+@@ -1634,6 +1634,20 @@ static void print_stats(HvCpu *cpu, int force) {
+         }
+     }
+     if (m->prof) print_profile(m);
++    { /* Host memory of this process: what the lazily committed guest RAM
++       actually costs, how much of it is huge-page backed, and the faults of
++       the last interval (minor = first touch of a guest page). */
++        static uint64_t prev_min, prev_maj;
++        static int have_prev;
++        uint64_t rss = 0, huge = 0, minf = 0, majf = 0;
++        if (hv_host_mem_stats(&rss, &huge, &minf, &majf) == 0) {
++            fprintf(stderr, "  host mem: rss %.0f MB, anon huge %.0f MB, faults/s minor %.0f major %.0f\n",
++                    rss / 1024.0, huge / 1024.0,
++                    have_prev ? (double)(minf - prev_min) / dt : 0.0,
++                    have_prev ? (double)(majf - prev_maj) / dt : 0.0);
++            prev_min = minf, prev_maj = majf, have_prev = 1;
++        }
++    }
+     /* The five busiest system registers or SYS operations (reads + writes) this interval. */
+     for (int k = 0; k < 14; k++) {
+         uint64_t best = 0;
+--- a/accel/henge/engine/core/machine.c
++++ b/accel/henge/engine/core/machine.c
+@@ -417,7 +417,19 @@ int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int
+     r->ijc_va = calloc(pages, sizeof *r->ijc_va);
+     r->chain_head = calloc((size_t)1 << r->pages_log2, sizeof *r->chain_head);
+     r->whint = calloc(pages * HV_MAX_CPUS, sizeof *r->whint);
+-    return r->code_pages && r->page_gen && r->ijc_va && r->chain_head && r->whint ? 0 : -1;
++    if (!r->code_pages || !r->page_gen || !r->ijc_va || !r->chain_head || !r->whint) return -1;
++    /* A lazily committed region is backed by host pages as the guest touches
++       it; asking for huge pages keeps the host TLB from thrashing on a multi
++       gigabyte guest. Read-only windows (pflash) and small regions skip it. */
++    if (host && !readonly && size >= (2ull << 20)) hv_ram_thp_hint(host, size);
++    return 0;
++}
++
++__attribute__((weak)) void hv_ram_thp_hint(void *host, uint64_t size) { (void)host; (void)size; }
++
++__attribute__((weak)) int hv_host_mem_stats(uint64_t *rss_kb, uint64_t *anonhuge_kb, uint64_t *minflt, uint64_t *majflt) {
++    *rss_kb = *anonhuge_kb = *minflt = *majflt = 0;
++    return -1;
+ }
+ 
+ int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
+--- a/accel/henge/engine/core/machine.h
++++ b/accel/henge/engine/core/machine.h
+@@ -570,6 +570,12 @@ int hv_machine_init(HvMachine *m, size_t jit_bytes);
+ int hv_machine_init_jit(HvMachine *m, void *rx, void *rw, size_t jit_bytes);
+ void hv_machine_free(HvMachine *m);
+ int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int readonly);
++/* Host hint for a guest RAM region: transparent huge pages where the host
++   allows them. Weak no-op in machine.c; plat_linux.c has the Linux version. */
++void hv_ram_thp_hint(void *host, uint64_t size);
++/* --stats: this process's resident memory, huge-page backed memory and
++   cumulative page faults. Returns 0 when the numbers were read. */
++int hv_host_mem_stats(uint64_t *rss_kb, uint64_t *anonhuge_kb, uint64_t *minflt, uint64_t *majflt);
+ int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
+                         uint64_t (*read)(void *, uint64_t, unsigned),
+                         void (*write)(void *, uint64_t, uint64_t, unsigned), const char *name);
