@@ -130,7 +130,26 @@ static int validate_mmu(HvMachine *m, HvCpu *cpu, uint64_t *data) {
     cpu->sctlr_el1&=~UINT64_C(1);cpu->pstate_extra&=~HV_PSTATE_PAN;hv_tlb_flush(cpu);
     const uint32_t mov42=0xd2800540; /* mov x0,#42 */
     if(hv_phys_write(m,CODE,&mov42,4) || !run_load(cpu,DATA+8,&x) || x!=42) return 25;
-    puts("{\"mode\":\"validate\",\"correct\":true,\"split\":true,\"mmu\":\"4k nonidentity\",\"tlbi\":true,\"pan_fault\":true,\"translation_fault\":true,\"smc\":true}");
+    /* A cross-page exit chained to a block in another page, after which that
+       page is rewritten: the stale chain must be undone, or the exit jumps
+       straight into the old translation and runs code the guest replaced. */
+    enum { CODE2 = CODE + 0x4000 };
+    unsigned char *code2=mmap(NULL,4096,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    if(code2==MAP_FAILED || hv_machine_add_ram(m,CODE2,4096,code2,0)) return 26;
+    ((uint32_t *)code2)[0]=0xd2800020; /* mov x0,#1 */
+    ((uint32_t *)code2)[1]=0xd65f03c0; /* ret */
+    l3[CODE2/4096]=CODE2|0x403|(2u<<6);
+    uint32_t jump=0x14000000u|((CODE2-CODE)>>2); /* b CODE2 */
+    if(hv_phys_write(m,CODE,&jump,4)) return 27;
+    uint64_t chained0=m->stats.chained;
+    if(!run_load(cpu,0,&x) || x!=1) return 28;
+    if(!run_load(cpu,0,&x) || x!=1) return 29;
+    if(m->stats.chained==chained0) { fprintf(stderr,"chain test: the exit was never chained\n"); return 30; }
+    const uint32_t mov_x0_2=0xd2800040; /* mov x0,#2 */
+    if(hv_phys_write(m,CODE2,&mov_x0_2,4)) return 31;
+    if(!run_load(cpu,0,&x)) return 32;
+    if(x!=2) { fprintf(stderr,"chain test: stale chained exit ran x0=%"PRIu64" after its target page was rewritten\n",x); return 33; }
+    puts("{\"mode\":\"validate\",\"correct\":true,\"split\":true,\"mmu\":\"4k nonidentity\",\"tlbi\":true,\"pan_fault\":true,\"translation_fault\":true,\"smc\":true,\"chained_smc\":true}");
     /* Keep page table mapping until machine teardown; process exit releases it. */
     return 0;
 }

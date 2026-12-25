@@ -11,6 +11,9 @@ VARIANTS = {"henge": 0, "before": 10, "indexed": 12, "poll": 13, "qalign": 14}
 if os.environ.get("AURORA_BENCH") == "v8":
     OUT = ROOT / "build/bench-v8"
     VARIANTS = {"henge": 0, "qalign": 14, "request": 15}
+if os.environ.get("AURORA_BENCH") == "chain":
+    OUT = ROOT / "build/bench-chain"
+    VARIANTS = {"r0023": 23, "r0024": 24}
 spec = importlib.util.spec_from_file_location("recipe", ROOT / "build-tools/prepare-aurora-native.py")
 recipe = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(recipe)
@@ -27,7 +30,8 @@ def build(variant, race=False):
             recipe.apply(work, b"".join(c for c in re.split(rb"(?m)(?=^--- a/)", source("0002-henge-accel.patch"))
                                         if c.startswith((b"--- a/accel/henge/", b"--- a/include/system/henge-"))))
             for path in sorted(recipe.OVERLAY.glob("*.patch")):
-                if path.name.startswith("0011-") or int(path.name[:4]) > VARIANTS[variant]:
+                # 0011 replaces a Henge patch via the recipe; 0018/0022 touch QEMU's NVMe device.
+                if path.name.startswith(("0011-", "0018-", "0022-")) or int(path.name[:4]) > VARIANTS[variant]:
                     continue
                 recipe.apply(work, path.read_bytes().replace(b"\r\n", b"\n"))
         e = work / "accel/henge/engine"

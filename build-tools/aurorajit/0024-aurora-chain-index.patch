@@ -1,6 +1,40 @@
---- a/accel/henge/engine/core/machine.c	2026-12-25 23:00:00.311926000 +0800
-+++ b/accel/henge/engine/core/machine.c	2026-12-25 23:32:04.559762800 +0800
-@@ -97,8 +97,8 @@
+--- a/accel/henge/engine/core/dispatch.c
++++ b/accel/henge/engine/core/dispatch.c
+@@ -185,7 +185,9 @@ void hv_flush_blocks(HvMachine *m) {
+     memset(m->hash, 0, sizeof m->hash);
+     m->nblocks = 0;
+     m->nslots = 0;
+-    m->nxchained = 0;
++    for (int i = 0; i < m->nram; i++)
++        if (m->ram[i].chain_head)
++            memset(m->ram[i].chain_head, 0, sizeof(uint32_t) << m->ram[i].pages_log2);
+     hv_jit_reset(&m->jit);
+     m->jit.limit = hv_knob[HV_K_JITCAP] > 0 ? ((size_t)hv_knob[HV_K_JITCAP] << 20) / sizeof(uint32_t) : 0; /* MB of it to use (testing) */
+     /* HV_JIT_POISON: nothing old is left to run, so a stale pointer faults where it is used. */
+@@ -1578,8 +1580,8 @@ static void print_stats(HvCpu *cpu, int force) {
+                 RATE(chained_early), RATE(fast_resumes));
+         fprintf(stderr, "  exit requests/s: TLBI posts %.0f, wakes %.0f (of them device work %.0f), kick all %.0f, own %.0f\n",
+                 RATE(kick_src[0]), RATE(kick_src[1]), RATE(kick_src[3]), RATE(kick_src[2]), RATE(kick_src[4]));
+-        fprintf(stderr, "  light refills %.0fK/s, light branch-cache fills %.0fK/s, chained to other pages %.0f/s\n", RATE(refills) / 1e3,
+-                RATE(ijc_light) / 1e3, RATE(xchained));
++        fprintf(stderr, "  light refills %.0fK/s, light branch-cache fills %.0fK/s, chained to other pages %.0f/s, chain scans %.0fK/s\n", RATE(refills) / 1e3,
++                RATE(ijc_light) / 1e3, RATE(xchained), RATE(chain_scans) / 1e3);
+         fprintf(stderr, "  process switches: %.0f/s saved, %.0f/s restored (%.0f entries each)\n", RATE(stash_saves), RATE(stash_hits),
+                 s->stash_hits - last.stash_hits ? (double)(s->stash_entries - last.stash_entries) / (s->stash_hits - last.stash_hits) : 0.0);
+         fprintf(stderr, "  tlb misses K/s: el0 empty %.0f el0 conflict %.0f el1 empty %.0f el1 conflict %.0f\n",
+@@ -1670,7 +1672,8 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
+             return;
+         }
+         m->slot_xpa[idx] = page_pa | 1;
+-        m->xchained[m->nxchained++] = idx;
++        m->slot_chain_next[idx] = b->ram->chain_head[b->pg];
++        b->ram->chain_head[b->pg] = idx + 1;
+         __atomic_store_n(slot, (uint64_t)(uintptr_t)b->code, __ATOMIC_RELEASE);
+         uint32_t *site = m->slot_site[idx];
+         int64_t off = site ? b->code - site : 0;
+--- a/accel/henge/engine/core/machine.c
++++ b/accel/henge/engine/core/machine.c
+@@ -97,8 +97,8 @@ static int init_rest(HvMachine *m) {
      m->slot_cond = calloc(m->max_slots, sizeof *m->slot_cond);
      m->slot_xa = calloc(m->max_slots, sizeof *m->slot_xa);
      m->slot_xpa = calloc(m->max_slots, sizeof *m->slot_xpa);
@@ -11,7 +45,7 @@
      pthread_mutex_init(&m->big_mu, NULL);
      pthread_cond_init(&m->big_cv, NULL);
      pthread_mutexattr_t ra;
-@@ -330,6 +330,7 @@
+@@ -330,6 +330,7 @@ void hv_machine_free(HvMachine *m) {
          free(m->ram[i].code_pages);
          free(m->ram[i].page_gen);
          free(m->ram[i].ijc_va);
@@ -19,7 +53,7 @@
      }
      free(m->blocks);
      for (int i = 0; i < HV_MAX_CPUS; i++) {
-@@ -347,7 +348,7 @@
+@@ -347,7 +348,7 @@ void hv_machine_free(HvMachine *m) {
      free(m->slot_cond);
      free(m->slot_xa);
      free(m->slot_xpa);
@@ -28,7 +62,7 @@
  }
  
  int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int readonly) {
-@@ -414,8 +415,9 @@
+@@ -414,8 +415,9 @@ int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int
      }
      r->page_gen = calloc(pages, sizeof *r->page_gen);
      r->ijc_va = calloc(pages, sizeof *r->ijc_va);
@@ -39,7 +73,7 @@
  }
  
  int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
-@@ -438,6 +440,31 @@
+@@ -438,6 +440,34 @@ uint32_t *hv_smc_counts;
  uint64_t *hv_smc_last;
  uint64_t hv_smc_pages, hv_smc_cpu, hv_smc_dma;
  
@@ -53,8 +87,11 @@
 +        if (r && r->chain_head && pa - r->pa < r->size) {
 +            uint64_t pg = (pa - r->pa) >> HV_TLB_PAGE_BITS;
 +            uint32_t *link = &r->chain_head[pg];
-+            while (*link) {
++            /* No list can be longer than the slots ever allocated; a corrupted
++               one must not spin here with the translation lock held. */
++            for (uint32_t guard = m->nslots + 1; *link && guard; guard--) {
 +                uint32_t cur = *link - 1;
++                if (cur >= m->max_slots) break;
 +                if (cur == idx) {
 +                    *link = m->slot_chain_next[cur];
 +                    break;
@@ -71,7 +108,7 @@
  void hv_invalidate_code(HvMachine *m, uint64_t pa) {
      HvRam *r = hv_ram_lookup(m, pa);
      if (!r) return;
-@@ -460,21 +487,23 @@
+@@ -460,21 +490,24 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
         as chaining them is: one that saw the old generation is done by now. */
      pthread_mutex_lock(&m->tr_mu);
      uint64_t tpa = (r->pa + (pg << HV_TLB_PAGE_BITS)) | 1;
@@ -88,10 +125,12 @@
 -            uint32_t insn = 0x14000000u | (uint32_t)((m->slot_stub[idx] - site) & 0x3ffffff); /* back to its stub */
 -            hv_jit_write(&m->jit, site, &insn, 4);
 -            hv_jit_finish(&m->jit, site, 1);
-+    uint32_t idx = r->chain_head[pg];
++    uint32_t link = r->chain_head[pg];
 +    r->chain_head[pg] = 0;
-+    while (idx) {
-+        uint32_t next = m->slot_chain_next[idx];
++    for (uint32_t guard = m->nslots + 1; link && guard; guard--) {
++        uint32_t idx = link - 1; /* chain links hold index + 1, 0 = end of list */
++        if (idx >= m->max_slots) break;
++        link = m->slot_chain_next[idx];
 +        m->stats.chain_scans++;
 +        m->slot_chain_next[idx] = 0;
 +        if (m->slot_xpa[idx] == tpa) {
@@ -105,13 +144,12 @@
 +            }
          }
 -        m->xchained[k] = m->xchained[--m->nxchained];
-+        idx = next;
      }
      pthread_mutex_unlock(&m->tr_mu);
      /* The indirect-branch cache may lead into the stale blocks. Which entries:
---- a/accel/henge/engine/core/machine.h	2026-12-25 23:00:00.313738800 +0800
-+++ b/accel/henge/engine/core/machine.h	2026-12-25 23:32:03.629832800 +0800
-@@ -24,6 +24,10 @@
+--- a/accel/henge/engine/core/machine.h
++++ b/accel/henge/engine/core/machine.h
+@@ -24,6 +24,10 @@ typedef struct HvRam {
         to drop only that page's IJC entries instead of the whole cache; ~0 keeps
         the coarse reset for aliased pages, where one VA page is not enough. */
      uint64_t *ijc_va;
@@ -122,7 +160,7 @@
      /* Identifies this slot's current occupancy.  Bumped by add_ram() *and* by
         del_ram(), which is what makes it worth having.
  
-@@ -146,6 +150,7 @@
+@@ -146,6 +150,7 @@ typedef struct HvStats {
      uint64_t mem_shape[8];
      uint64_t chained, ijc_fills, ijc_resets;
      uint64_t xchained;
@@ -130,7 +168,7 @@
      uint64_t kick_src[5];     /* exit_req set by: a request (TLBI), hv_cpu_wake, kick_all, hv_machine_wake, the CPU itself */        /* of them, exits to another page (TLB-checked) */
      uint64_t syncs, sync_ticks;        /* TLBI acks waited for, and host ticks spent waiting */
      uint64_t dev_waits, dev_wait_ticks; /* device lock taken while another CPU held it */
-@@ -443,7 +448,7 @@
+@@ -443,7 +448,7 @@ typedef struct HvMachine {
         block (0: a same-page exit), and once chained, the target's physical page
         (| 1) so that invalidating its code can unchain it. xchained lists them. */
      uint64_t *slot_xa, *slot_xpa;
@@ -139,7 +177,7 @@
      uint32_t nslots;
      HvCpu *cpu;              /* CPU 0: the one that polls devices */
      HvCpu *cpus[HV_MAX_CPUS]; /* every CPU, so device and invalidation code can ask them to leave */
-@@ -569,6 +574,10 @@
+@@ -569,6 +574,10 @@ int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
  HvRam *hv_ram_lookup(HvMachine *m, uint64_t pa);
  /* Drop the translations made from the RAM page holding pa (it was written, or the guest invalidated it). */
  void hv_invalidate_code(HvMachine *m, uint64_t pa);
@@ -150,43 +188,9 @@
  void hv_ret_clear(HvCpu *cpu);
  int hv_ic_ivau_drops(void);
  /* Settings that say how to translate or wait, to compare ways of doing it in one running guest
---- a/accel/henge/engine/core/dispatch.c	2026-12-25 23:00:00.316900900 +0800
-+++ b/accel/henge/engine/core/dispatch.c	2026-12-25 23:01:56.530122200 +0800
-@@ -185,7 +185,9 @@
-     memset(m->hash, 0, sizeof m->hash);
-     m->nblocks = 0;
-     m->nslots = 0;
--    m->nxchained = 0;
-+    for (int i = 0; i < m->nram; i++)
-+        if (m->ram[i].chain_head)
-+            memset(m->ram[i].chain_head, 0, sizeof(uint32_t) << m->ram[i].pages_log2);
-     hv_jit_reset(&m->jit);
-     m->jit.limit = hv_knob[HV_K_JITCAP] > 0 ? ((size_t)hv_knob[HV_K_JITCAP] << 20) / sizeof(uint32_t) : 0; /* MB of it to use (testing) */
-     /* HV_JIT_POISON: nothing old is left to run, so a stale pointer faults where it is used. */
-@@ -1578,8 +1580,8 @@
-                 RATE(chained_early), RATE(fast_resumes));
-         fprintf(stderr, "  exit requests/s: TLBI posts %.0f, wakes %.0f (of them device work %.0f), kick all %.0f, own %.0f\n",
-                 RATE(kick_src[0]), RATE(kick_src[1]), RATE(kick_src[3]), RATE(kick_src[2]), RATE(kick_src[4]));
--        fprintf(stderr, "  light refills %.0fK/s, light branch-cache fills %.0fK/s, chained to other pages %.0f/s\n", RATE(refills) / 1e3,
--                RATE(ijc_light) / 1e3, RATE(xchained));
-+        fprintf(stderr, "  light refills %.0fK/s, light branch-cache fills %.0fK/s, chained to other pages %.0f/s, chain scans %.0fK/s\n", RATE(refills) / 1e3,
-+                RATE(ijc_light) / 1e3, RATE(xchained), RATE(chain_scans) / 1e3);
-         fprintf(stderr, "  process switches: %.0f/s saved, %.0f/s restored (%.0f entries each)\n", RATE(stash_saves), RATE(stash_hits),
-                 s->stash_hits - last.stash_hits ? (double)(s->stash_entries - last.stash_entries) / (s->stash_hits - last.stash_hits) : 0.0);
-         fprintf(stderr, "  tlb misses K/s: el0 empty %.0f el0 conflict %.0f el1 empty %.0f el1 conflict %.0f\n",
-@@ -1670,7 +1672,8 @@
-             return;
-         }
-         m->slot_xpa[idx] = page_pa | 1;
--        m->xchained[m->nxchained++] = idx;
-+        m->slot_chain_next[idx] = b->ram->chain_head[b->pg];
-+        b->ram->chain_head[b->pg] = idx + 1;
-         __atomic_store_n(slot, (uint64_t)(uintptr_t)b->code, __ATOMIC_RELEASE);
-         uint32_t *site = m->slot_site[idx];
-         int64_t off = site ? b->code - site : 0;
---- a/accel/henge/engine/core/translate.c	2026-12-25 23:31:45.427802800 +0800
-+++ b/accel/henge/engine/core/translate.c	2026-12-25 23:32:05.573987400 +0800
-@@ -395,7 +395,7 @@
+--- a/accel/henge/engine/core/translate.c
++++ b/accel/henge/engine/core/translate.c
+@@ -396,7 +396,7 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
      e->m->slot_site[slot_index] = NULL; /* until placed: what it held is a dropped block's */
      e->m->slot_cond[slot_index] = NULL;
      e->m->slot_xa[slot_index] = xa;
