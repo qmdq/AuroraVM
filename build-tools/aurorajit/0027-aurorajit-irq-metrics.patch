@@ -1,0 +1,358 @@
+--- a/accel/henge/engine/core/dispatch.c
++++ b/accel/henge/engine/core/dispatch.c
+@@ -15,6 +15,7 @@
+ #include "mmu.h"
+ #include "sysreg.h"
+ #include "translate.h"
++#include "gicv3.h"
+ 
+ 
+ /* ---- interrupt chain trace (HV_IRQTRACE=1) -------------------------------- */
+@@ -213,11 +214,12 @@ static void park(HvCpu *cpu) {
+ /* Single consumer. Keep both sequence loads in their original order and
+    leave the locked drain, invalidations and release ack in machine.c.
+    A racing producer also sets exit_req after publishing its sequence. */
+-static inline void poll_requests(HvCpu *cpu) {
++static inline int poll_requests(HvCpu *cpu) {
+     HvPerCpu *p = cpu->pc_state;
+     uint64_t seq = __atomic_load_n(&p->req_seq, __ATOMIC_ACQUIRE);
+     if (__builtin_expect(seq != __atomic_load_n(&p->ack_seq, __ATOMIC_RELAXED), 0))
+-        hv_cpu_process_requests(cpu);
++        return hv_cpu_process_requests(cpu), 1;
++    return 0;
+ }
+ 
+ static void unpark(HvCpu *cpu) {
+@@ -1580,6 +1582,19 @@ static void print_stats(HvCpu *cpu, int force) {
+                 RATE(chained_early), RATE(fast_resumes));
+         fprintf(stderr, "  exit requests/s: TLBI posts %.0f, wakes %.0f (of them device work %.0f), kick all %.0f, own %.0f\n",
+                 RATE(kick_src[0]), RATE(kick_src[1]), RATE(kick_src[3]), RATE(kick_src[2]), RATE(kick_src[4]));
++        { /* consumed kicks per CPU: all, then how many ended in a taken
++             interrupt, carried a request, or did neither */
++            fprintf(stderr, "  kicks consumed/s (irq/request/nothing):");
++            for (int ci = 0; ci < m->ncpus && ci < HV_MAX_CPUS; ci++) {
++                uint64_t a = s->wake_kind[ci] - last.wake_kind[ci];
++                if (!a && !s->wake_kind[ci]) continue;
++                fprintf(stderr, " cpu%d %.0f (%.0f/%.0f/%.0f)", ci, (double)a / dt,
++                        (double)(s->wake_kind[HV_MAX_CPUS + ci] - last.wake_kind[HV_MAX_CPUS + ci]) / dt,
++                        (double)(s->wake_kind[2 * HV_MAX_CPUS + ci] - last.wake_kind[2 * HV_MAX_CPUS + ci]) / dt,
++                        (double)(s->wake_kind[3 * HV_MAX_CPUS + ci] - last.wake_kind[3 * HV_MAX_CPUS + ci]) / dt);
++            }
++            fprintf(stderr, "\n");
++        }
+         fprintf(stderr, "  light refills %.0fK/s, light branch-cache fills %.0fK/s, chained to other pages %.0f/s, chain scans %.0fK/s\n", RATE(refills) / 1e3,
+                 RATE(ijc_light) / 1e3, RATE(xchained), RATE(chain_scans) / 1e3);
+         fprintf(stderr, "  process switches: %.0f/s saved, %.0f/s restored (%.0f entries each)\n", RATE(stash_saves), RATE(stash_hits),
+@@ -1602,14 +1617,39 @@ static void print_stats(HvCpu *cpu, int force) {
+                 HvMmio *d = &m->mmio[i];
+                 uint64_t r = d->reads - d->reads_prev, w = d->writes - d->writes_prev;
+                 d->reads_prev = d->reads, d->writes_prev = d->writes;
++                /* The busiest registers of the interval. A register that
++                   re-entered the table keeps a stale n_prev, so its delta is
++                   whatever it counted since. */
++                uint32_t top[12], nt = 0;
++                uint64_t dl[12];
++                for (uint32_t k = 0; k < d->reg_n && k < 12; k++) {
++                    dl[k] = d->reg[k].n - d->reg[k].n_prev;
++                    d->reg[k].n_prev = d->reg[k].n;
++                    if (dl[k]) top[nt++] = k;
++                }
++                for (uint32_t a = 1; a < nt; a++) { /* largest interval count first */
++                    uint32_t v = top[a], b = a;
++                    while (b && dl[top[b - 1]] < dl[v]) { top[b] = top[b - 1]; b--; }
++                    top[b] = v;
++                }
+                 if (!r && !w) continue;
+                 total += r + w;
+                 fprintf(stderr, "  mmio region %s: reads %.0fK/s writes %.0fK/s%s\n", d->name ? d->name : "?",
+                         r / dt / 1e3, w / dt / 1e3, d->self_locked ? " (engine)" : "");
++                if (nt) {
++                    fprintf(stderr, "    regs:");
++                    for (uint32_t k = 0; k < nt && k < 5; k++) {
++                        HvMmioReg *e = &d->reg[top[k]];
++                        fprintf(stderr, " %c%llx/%u=%.0fK/s", e->is_write ? 'w' : 'r', (unsigned long long)e->off, e->size,
++                                (double)dl[top[k]] / dt / 1e3);
++                    }
++                    fprintf(stderr, "\n");
++                }
+             }
+             if (total)
+                 fprintf(stderr, "  mmio region total: %.0fK/s\n", total / dt / 1e3);
+         }
++        hv_gicv3_stats_print(m, dt);
+         fprintf(stderr, "  light fills into: empty %.0fK/s, live other salt %.0fK/s, dead salt %.0fK/s, same salt %.0fK/s\n",
+                 RATE(light_kind[0]) / 1e3, RATE(light_kind[1]) / 1e3, RATE(light_kind[3]) / 1e3, RATE(light_kind[2]) / 1e3);
+         fprintf(stderr, "  misses at: RET %.0fK/s, BR/BLR %.0fK/s, B/BL %.0fK/s, conditional %.0fK/s, MSR %.0fK/s, other %.0fK/s, unknown %.0fK/s\n",
+@@ -1864,7 +1904,7 @@ static int run_loop(HvCpu *cpu, int one) {
+             prev_b = NULL;
+             continue;
+         }
+-        poll_requests(cpu);
++        int req_handled = poll_requests(cpu);
+         if (cpu->halted) return HV_EXIT_HALT;
+         if (cpu->off) {
+             hv_adpf_batch_cancel(&batch);
+@@ -1901,10 +1941,19 @@ static int run_loop(HvCpu *cpu, int one) {
+             cpu->timer_due = next_due;
+         }
+         int why = pending_chain ? 0 : kicked ? 1 : last_reason != HV_EXIT_BRANCH ? 2 : 5;
+-        if (hv_check_interrupts(cpu)) {
++        int irq_taken = hv_check_interrupts(cpu);
++        if (irq_taken) {
+             pending_chain = NULL;
+             why = 3;
+         }
++        if (m->stats_interval && kicked && cpu->index < HV_MAX_CPUS) {
++            /* What a consumed exit_req led to. The tick only computes a
++               deadline, so a kick with neither an interrupt nor a request is
++               the kicker's round trip with nothing to do. */
++            unsigned ci = cpu->index;
++            m->stats.wake_kind[ci]++;
++            m->stats.wake_kind[(irq_taken ? 1 : req_handled ? 2 : 3) * HV_MAX_CPUS + ci]++;
++        }
+         /* 影子 settle 点 #1：块边界（BQL 区内；影子期奢侈品，翻权威后由 census 配对替代）。 */
+         extern int henge_gic_instr_active(void);
+         extern int henge_shadow_bb(HvCpu *cpu);
+--- a/accel/henge/engine/core/machine.c
++++ b/accel/henge/engine/core/machine.c
+@@ -571,6 +571,28 @@ HvMmio *hv_mmio_lookup(HvMachine *m, uint64_t pa) {
+     return best;
+ }
+ 
++/* --stats: which register of the region was hit. Plain writes from the vCPU
++   threads: a racing pair may lose one count or one new entry, never the
++   table's bounds (reg_n only ever grows by one from a value read below). */
++static void mmio_reg_note(HvMmio *d, uint64_t off, unsigned size, int is_write) {
++    uint32_t n = d->reg_n, i, least = 0;
++    for (i = 0; i < n; i++) {
++        if (d->reg[i].off == off && d->reg[i].size == size && d->reg[i].is_write == (uint8_t)is_write) {
++            d->reg[i].n++;
++            return;
++        }
++    }
++    if (n < 12) {
++        d->reg_n = n + 1;
++    } else {
++        for (i = 1; i < n; i++)
++            if (d->reg[i].n < d->reg[least].n) least = i;
++        n = least;
++    }
++    d->reg[n].off = off, d->reg[n].n = 1, d->reg[n].n_prev = 0;
++    d->reg[n].size = size, d->reg[n].is_write = (uint8_t)is_write;
++}
++
+ void *hv_phys_ptr(HvMachine *m, uint64_t pa, uint64_t len) {
+     HvRam *r = hv_ram_lookup(m, pa);
+     if (!r || pa + len - r->pa > r->size) return NULL;
+@@ -586,7 +608,10 @@ int hv_phys_read(HvMachine *m, uint64_t pa, void *buf, unsigned len) {
+     }
+     HvMmio *d = hv_mmio_lookup(m, pa);
+     if (!d || len > 8) return -1;
+-    if (m->stats_interval) d->reads++;
++    if (m->stats_interval) {
++        d->reads++;
++        mmio_reg_note(d, pa - d->pa, len, 0);
++    }
+     if (!d->self_locked) hv_dev_lock(m);
+     uint64_t v = d->read ? d->read(d->opaque, pa - d->pa, len) : 0;
+     if (!d->self_locked) hv_dev_unlock(m);
+@@ -630,7 +655,10 @@ int hv_phys_write(HvMachine *m, uint64_t pa, const void *buf, unsigned len) {
+     }
+     HvMmio *d = hv_mmio_lookup(m, pa);
+     if (!d || len > 8) return -1;
+-    if (m->stats_interval) d->writes++;
++    if (m->stats_interval) {
++        d->writes++;
++        mmio_reg_note(d, pa - d->pa, len, 1);
++    }
+     uint64_t v = 0;
+     memcpy(&v, buf, len);
+     if (m->log >= 3)
+--- a/accel/henge/engine/core/machine.h
++++ b/accel/henge/engine/core/machine.h
+@@ -49,6 +49,13 @@ typedef struct HvRam {
+     uint64_t *whint;
+ } HvRam;
+ 
++/* --stats only: one register (offset, width, direction) of an MMIO region. */
++typedef struct HvMmioReg {
++    uint64_t off, n, n_prev;
++    uint32_t size;
++    uint8_t is_write;
++} HvMmioReg;
++
+ typedef struct HvMmio {
+     uint64_t pa, size;
+     void *opaque;
+@@ -59,6 +66,11 @@ typedef struct HvMmio {
+     /* --stats only: accesses since boot, and the counts at the previous
+        print, for per-region rates. Plain increments from the vCPU threads. */
+     uint64_t reads, writes, reads_prev, writes_prev;
++    /* --stats only: the busiest registers of the region (offset, width,
++       direction). A register not in the table replaces the smallest entry,
++       so the table converges on the hot set without a hash on the path. */
++    HvMmioReg reg[12];
++    uint32_t reg_n;
+ } HvMmio;
+ 
+ typedef struct HvBlock {
+@@ -155,6 +167,7 @@ typedef struct HvStats {
+     uint64_t xchained;
+     uint64_t chain_scans;   /* slots visited by hv_invalidate_code */
+     uint64_t kick_src[5];     /* exit_req set by: a request (TLBI), hv_cpu_wake, kick_all, hv_machine_wake, the CPU itself */        /* of them, exits to another page (TLB-checked) */
++    uint64_t wake_kind[4 * HV_MAX_CPUS]; /* consumed exit_req per CPU: [0] all, [1] then took an interrupt, [2] then had a request, [3] neither */
+     uint64_t syncs, sync_ticks;        /* TLBI acks waited for, and host ticks spent waiting */
+     uint64_t dev_waits, dev_wait_ticks; /* device lock taken while another CPU held it */
+     uint64_t tr_waits, tr_wait_ticks;   /* translation lock likewise */
+--- a/accel/henge/engine/devices/gicv3.c
++++ b/accel/henge/engine/devices/gicv3.c
+@@ -156,6 +156,16 @@ uint64_t hv_gicv3_ppi_taken[8];
+ static uint64_t g_rise_ns[HV_MAX_CPUS];
+ static int g_iar_lat_on = -1;
+ static uint64_t g_iar_b[HV_MAX_CPUS][6], g_iar_n[HV_MAX_CPUS], g_iar_sum[HV_MAX_CPUS];
++/* --stats runs the same measurement without the env var, adds percentiles
++   over the last interval (ring of the newest samples) and the handler's own
++   length, IAR -> EOIR, kept per active-priority depth so nested ISRs do not
++   alias each other. Written by the vCPU threads, read by print_stats. */
++#define G_LAT_RING 256
++static int g_stats_on;
++static uint32_t g_rise_us[HV_MAX_CPUS][G_LAT_RING], g_rise_n[HV_MAX_CPUS];
++static uint32_t g_eoi_us[HV_MAX_CPUS][G_LAT_RING], g_eoi_n[HV_MAX_CPUS], g_eoi_sum_us[HV_MAX_CPUS];
++static uint64_t g_act_ns[HV_MAX_CPUS][32];
++static uint64_t g_spurious[HV_MAX_CPUS];
+ 
+ static uint64_t gic_now_ns(void)
+ {
+@@ -166,13 +176,76 @@ static uint64_t gic_now_ns(void)
+ 
+ static void iar_lat_note(int c, uint64_t intid)
+ {
+-    if (c < 0 || c >= HV_MAX_CPUS || intid == SPURIOUS || !g_rise_ns[c]) return;
++    if (c < 0 || c >= HV_MAX_CPUS) return;
++    if (intid == SPURIOUS) {
++        if (g_stats_on) g_spurious[c]++;
++        return;
++    }
++    if (!g_rise_ns[c]) return;
+     uint64_t d = gic_now_ns() - g_rise_ns[c];
+     g_rise_ns[c] = 0;
+     g_iar_n[c]++;
+     g_iar_sum[c] += d;
+     int b = d < 2000 ? 0 : d < 10000 ? 1 : d < 20000 ? 2 : d < 50000 ? 3 : d < 160000 ? 4 : 5;
+     g_iar_b[c][b]++;
++    if (g_stats_on) g_rise_us[c][g_rise_n[c]++ % G_LAT_RING] = (uint32_t)(d / 1000);
++}
++
++static void eoi_lat_note(int c, int depth)
++{
++    if (!g_stats_on || c < 0 || c >= HV_MAX_CPUS || depth <= 0 || depth > 32) return;
++    uint64_t t0 = g_act_ns[c][depth - 1];
++    g_act_ns[c][depth - 1] = 0;
++    if (!t0) return;
++    uint32_t us = (uint32_t)((gic_now_ns() - t0) / 1000);
++    g_eoi_us[c][g_eoi_n[c]++ % G_LAT_RING] = us;
++    g_eoi_sum_us[c] += us;
++}
++
++static uint32_t lat_pct(uint32_t *a, uint32_t n, double p)
++{
++    for (uint32_t i = 1; i < n; i++) { /* newest samples, at most the ring: insertion sort */
++        uint32_t v = a[i];
++        uint32_t j = i;
++        while (j && a[j - 1] > v) { a[j] = a[j - 1]; j--; }
++        a[j] = v;
++    }
++    return n ? a[(uint32_t)(p * (n - 1))] : 0;
++}
++
++/* The newest k samples of a ring, unwrapped into dst. */
++static uint32_t lat_recent(const uint32_t *ring, uint32_t n, uint32_t k, uint32_t *dst)
++{
++    if (k > n) k = n;
++    if (k > G_LAT_RING) k = G_LAT_RING;
++    for (uint32_t i = 0; i < k; i++) dst[i] = ring[(n - k + i) % G_LAT_RING];
++    return k;
++}
++
++void hv_gicv3_stats_print(HvMachine *m, double dt)
++{
++    static uint64_t prev_iar[HV_MAX_CPUS], prev_eoi[HV_MAX_CPUS], prev_spur[HV_MAX_CPUS], prev_eval;
++    uint32_t buf[G_LAT_RING];
++    if (!m || !m->gic || dt <= 0) return;
++    g_stats_on = 1;
++    fprintf(stderr, "  gic: hppi evals %.0fK/s", ((double)hv_gicv3_hppi_eval - (double)prev_eval) / dt / 1e3);
++    prev_eval = hv_gicv3_hppi_eval;
++    for (int c = 0; c < m->ncpus && c < HV_MAX_CPUS; c++) {
++        uint64_t iar = g_iar_n[c] - prev_iar[c], spur = g_spurious[c] - prev_spur[c];
++        prev_iar[c] = g_iar_n[c], prev_spur[c] = g_spurious[c];
++        if (!iar) continue;
++        uint32_t k = lat_recent(g_rise_us[c], g_rise_n[c], (uint32_t)iar, buf);
++        uint64_t p50 = lat_pct(buf, k, 0.50), p95 = lat_pct(buf, k, 0.95), p99 = lat_pct(buf, k, 0.99);
++        uint64_t eoi = g_eoi_n[c] - prev_eoi[c];
++        prev_eoi[c] = g_eoi_n[c];
++        uint32_t ek = lat_recent(g_eoi_us[c], g_eoi_n[c], (uint32_t)eoi, buf);
++        uint64_t ep99 = lat_pct(buf, ek, 0.99);
++        fprintf(stderr, "\n  gic cpu%d: iar %.0f/s (spurious %.0f/s), rise->iar us p50 %llu p95 %llu p99 %llu, iar->eoi n %.0f/s p99 %llu us",
++                c, (double)iar / dt, (double)spur / dt,
++                (unsigned long long)p50, (unsigned long long)p95, (unsigned long long)p99,
++                (double)eoi / dt, (unsigned long long)ep99);
++    }
++    fprintf(stderr, "\n");
+ }
+ 
+ void hv_gicv3_iar_lat_dump(void)
+@@ -193,6 +266,7 @@ void hv_gicv3_iar_lat_dump(void)
+ 
+ static void hv_gicv3_update_body(HvGic *g) {
+     hv_gicv3_hppi_eval++;
++    g_stats_on = g->m->stats_interval != 0;
+     for (int c = 0; c < ncpus(g); c++) {
+         int grp = 1;
+         int i = hppi_ex(g, c, 1, NULL, &grp);
+@@ -218,7 +292,7 @@ static void hv_gicv3_update_body(HvGic *g) {
+         if (irq && !p->irq_line && c < 8) {
+             hv_line_rises[c]++;
+             if (g_iar_lat_on < 0) g_iar_lat_on = getenv("HENGE_IAR_LAT") != NULL;
+-            if (g_iar_lat_on && c < HV_MAX_CPUS) g_rise_ns[c] = gic_now_ns();
++            if ((g_iar_lat_on || g_stats_on) && c < HV_MAX_CPUS) g_rise_ns[c] = gic_now_ns();
+         }
+         __atomic_store_n(&p->irq_line, irq, __ATOMIC_RELEASE);
+         __atomic_store_n(&p->fiq_line, fiq, __ATOMIC_RELEASE);
+@@ -298,6 +372,7 @@ static void end_of_interrupt(HvGic *g, int c, int intid) {
+     if (intid >= HV_GIC_NUM_IRQS && intid < HV_GIC_LPI_BASE) return;
+     if (intid >= HV_GIC_LPI_BASE + HV_GIC_MAX_LPIS) return;
+     HvGicCpu *k = &g->cpu[c];
++    eoi_lat_note(c, k->depth);
+     if (k->depth) k->depth--; /* priority drop: the most recent acknowledge */
+     if (intid < HV_GIC_NUM_IRQS && !(k->icc_ctlr & 2)) F(g, c, active, intid) = 0; /* EOImode 0 also deactivates */
+     hv_gicv3_update(g);
+@@ -312,12 +387,14 @@ static uint64_t icc_read_body(HvMachine *m, HvCpu *cpu, uint32_t reg) {
+     case R(3, 0, 4, 6, 0): return k->pmr;
+     case R(3, 0, 12, 12, 0): {                                          /* IAR1 */
+         uint64_t v = acknowledge(g, c, 1);
+-        if (g_iar_lat_on) iar_lat_note(c, v);
++        iar_lat_note(c, v);
++        if (g_stats_on && v != SPURIOUS && k->depth >= 1 && k->depth <= 32) g_act_ns[c][k->depth - 1] = gic_now_ns();
+         return v;
+     }
+     case R(3, 0, 12, 8, 0): {                                           /* IAR0 */
+         uint64_t v = acknowledge(g, c, 0);
+-        if (g_iar_lat_on) iar_lat_note(c, v);
++        iar_lat_note(c, v);
++        if (g_stats_on && v != SPURIOUS && k->depth >= 1 && k->depth <= 32) g_act_ns[c][k->depth - 1] = gic_now_ns();
+         return v;
+     }
+     case R(3, 0, 12, 12, 2):                                           /* HPPIR1 */
+--- a/accel/henge/engine/devices/gicv3.h
++++ b/accel/henge/engine/devices/gicv3.h
+@@ -6,6 +6,10 @@
+ 
+ #include "machine.h"
+ 
++/* --stats: interrupt line-rise -> IAR and IAR -> EOIR latencies per CPU, over
++   the last stats interval. */
++void hv_gicv3_stats_print(HvMachine *m, double dt);
++
+ /* GICv3 with one security state (DS=1), no LPIs or ITS: the distributor, one
+    redistributor per CPU, and each CPU's ICC_* system registers. INTIDs 0-15
+    are SGIs, 16-31 PPIs (both banked per CPU), 32 and up SPIs. */

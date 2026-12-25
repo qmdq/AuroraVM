@@ -87,6 +87,32 @@ for line in text:
         if m:
             cur.setdefault("mmio", {})[m.group(1)] = (float(m.group(2)), float(m.group(3)), m.group(4).strip())
             cur["mmio_total"] = cur.get("mmio_total", 0) + (float(m.group(2)) + float(m.group(3))) * 1e3
+            cur["mmio_last"] = m.group(1)
+    elif line.startswith("    regs:"):
+        # `regs: w0x1000/4=12.3K/s r0x1008/4=3.0K/s`: the busiest registers of the region above.
+        regs = re.findall(r"([rw])0x([0-9a-f]+)/(\d+)=([0-9.]+)K/s", line)
+        if regs and cur.get("mmio_last"):
+            cur.setdefault("regs", {})[cur["mmio_last"]] = [(w, int(off, 16), int(sz), float(n) * 1e3) for w, off, sz, n in regs]
+    elif line.startswith("kicks consumed/s"):
+        cur["kicks:all"] = 0
+        cur["kicks:irq"] = cur["kicks:req"] = cur["kicks:none"] = 0
+        for m in re.finditer(r"cpu(\d+) (\d+) \((\d+)/(\d+)/(\d+)\)", line):
+            cur["kicks:all"] += int(m.group(2))
+            cur["kicks:irq"] += int(m.group(3))
+            cur["kicks:req"] += int(m.group(4))
+            cur["kicks:none"] += int(m.group(5))
+    elif line.startswith("gic:"):
+        cur["gic:evals"] = rate(line, "hppi evals")
+    elif line.startswith("gic cpu"):
+        m = re.search(r"iar (\d+)/s \(spurious (\d+)/s\), rise->iar us p50 (\d+) p95 (\d+) p99 (\d+), iar->eoi n (\d+)/s p99 (\d+) us", line)
+        if m:
+            cur["gic:iar"] = cur.get("gic:iar", 0) + int(m.group(1))
+            cur["gic:spur"] = cur.get("gic:spur", 0) + int(m.group(2))
+            cur["gic:p50"] = max(cur.get("gic:p50", 0), int(m.group(3)))
+            cur["gic:p95"] = max(cur.get("gic:p95", 0), int(m.group(4)))
+            cur["gic:p99"] = max(cur.get("gic:p99", 0), int(m.group(5)))
+            cur["gic:eoi"] = cur.get("gic:eoi", 0) + int(m.group(6))
+            cur["gic:eoi_p99"] = max(cur.get("gic:eoi_p99", 0), int(m.group(7)))
     elif re.match(r"\s*S[13]_\d_C[0-9A-F]+_C\d_\d:", line):
         m = re.match(r"\s*(S[13]_\d_C[0-9A-F]+_C\d_\d): (\d+) reads (\d+) writes", line)
         if m:
@@ -111,15 +137,18 @@ def deltas(key):
 
 
 irq = deltas("irq:delivered")
-print("t  blocks/s  guestM/s  slowmem  mmio  pgend  other  tlbmiss | sysreg/s  BR/BLRmiss  entries  miss%  chain% | kicks/s tlbi  wakes  kickall | refillwalks  ijc fills  irq/s")
+print("t  blocks/s  guestM/s  slowmem  mmio  pgend  other  tlbmiss | sysreg/s  BR/BLRmiss  entries  miss%  chain% | kicks/s tlbi  wakes  kickall | refillwalks  ijc fills  irq/s | kick irq/req/none  gic iar/s p50/p95/p99us eoi_p99")
 for b, i in zip(blocks, irq):
     g = b.get("guest-insns")
     sysr = sum(r + w for _, r, w in b.get("sysreg", []))
+    kicks = f"{b.get('kicks:irq', 0)}/{b.get('kicks:req', 0)}/{b.get('kicks:none', 0)}" if "kicks:all" in b else "-"
+    gic = (f"{b.get('gic:iar', 0):>5} {b.get('gic:p50', 0):>3}/{b.get('gic:p95', 0):>3}/{b.get('gic:p99', 0):>4} {b.get('gic:eoi_p99', 0):>4}"
+           if "gic:iar" in b else "-")
     print(f"{b['t']:>3} {b['blocks']/1e3:7.0f}K {((g or 0)/1e6):7.2f}M {(b.get('slow mem') or 0)/1e3:6.0f}K {(b.get('sm:mmio') or 0)/1e3:5.0f}K "
           f"{(b.get('sm:page end') or 0)/1e3:5.0f}K {(b.get('sm:other') or 0)/1e3:5.0f}K {(b.get('sm:tlb miss') or 0)/1e3:5.0f}K | {sysr/1e3:7.1f}K "
           f"{(b.get('miss:BR/BLR') or 0)/1e3:9.0f}K {(b.get('entries') or 0)/1e6:6.2f}M {b.get('ent:miss%')!s:>5} {b.get('ent:chain%')!s:>6} | "
           f"{(b.get('req:kickall') or 0):>6.0f} {(b.get('req:tlbi') or 0):>5.0f} {(b.get('req:wakes') or 0):>6.0f} {(b.get('req:kickall') or 0):>7.0f} | "
-          f"{(b.get('refill:walks') or 0)/1e3:9.0f}K {(b.get('ijc:fills') or 0)/1e3:9.1f}K {('-' if i is None else f'{i:.0f}'):>6}")
+          f"{(b.get('refill:walks') or 0)/1e3:9.0f}K {(b.get('ijc:fills') or 0)/1e3:9.1f}K {('-' if i is None else f'{i:.0f}'):>6} | {kicks:<16} {gic}")
 
 if any(b.get("mmio") for b in blocks):
     print("\nMMIO by region (K/s reads+writes, summed over blocks that reported):")
@@ -130,6 +159,16 @@ if any(b.get("mmio") for b in blocks):
             regions[name] = (agg_r + r, agg_w + w, tag0, n + 1)
     for name, (r, w, tag, n) in sorted(regions.items(), key=lambda kv: -(kv[1][0] + kv[1][1])):
         print(f"  {name:<16} reads {r/len(blocks):>7.1f}K/s  writes {w/len(blocks):>7.1f}K/s  ({tag or 'QEMU'})")
+    if any(b.get("regs") for b in blocks):
+        print("\nMMIO registers (K/s, summed over blocks that reported them):")
+        regs = {}
+        for b in blocks:
+            for name, lst in b.get("regs", {}).items():
+                for w, off, sz, n in lst:
+                    key = (name, w, off, sz)
+                    regs[key] = regs.get(key, 0) + n
+        for (name, w, off, sz), n in sorted(regs.items(), key=lambda kv: -kv[1])[:top]:
+            print(f"  {name:<14} {w}+0x{off:<8x}/{sz:<2} {n/len(blocks):>9.1f}K/s")
 
 print("\nsysreg histogram (reads+writes per second, summed over blocks):")
 agg = {}
