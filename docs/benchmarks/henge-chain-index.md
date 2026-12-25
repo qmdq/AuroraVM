@@ -61,3 +61,24 @@ refill 的死循环），没有 Page Walk Cache；每次非提前拒绝的 refil
 - APK 内引擎哈希一致，含 TPM 2.0 开关与 0023/0024。
 - 真机 A/B（pre-chain 2068f1dc vs post-chain 51e7334e 的 Linux 启动
   `flush_smc`、`chain scans`、启动时间）待手机恢复 ADB 连接后执行。
+
+## 真机复现与结论（2026-12-26）
+
+真机上 `2bf0a198` 仍在 "Start boot option" 卡死，PC 回归没覆盖到的路径有
+两处：
+
+1. `hv_invalidate_code` 遍历每页链表时没有把 `index + 1` 编码减 1，清错
+   槽位、漏掉真正链接到被改写页的出口，客户机跳进过期 JIT 代码。现已改为
+   解码后遍历，并给 `hv_unchain_slot` 与失效遍历都加了长度上界。
+2. 真正让固件停住的是同批的 0023（CNTVCT 内联），不是本补丁：内联读
+   没有减 `timer_epoch`，固件算出的 CVAL 比引擎定时器时基大 1.4e11，
+   `cpu0 take: delivered=0`。同一棵树去掉 0023 后 63 秒进 WinPE。详见
+   `henge-cntvct-inline.md`。
+
+回归用例：`bench.c validate` 新增 `chained_smc`，A 页 `b CODE2`，跑两次
+让跨页出口链接到 B 页，`hv_phys_write` 把 B 改成 `mov x0,#2`，第三次必须
+读到 2。手机原生 bench 上，差一版本稳定返回 33（读到 1），修复版本通过。
+
+最终引擎 `aee608a355ca901cdcf9d2f6ee67016b6699ec833029ec787e65cea8ab900b9b`
+（0020–0022 + 修复后的 0024，不含 0023）：真机 WinPE 63.3 秒就绪，对照
+引擎（无 0024）63.6 秒。APK `2.0.7-AuroraJIT-r0024-Test` 已安装。
