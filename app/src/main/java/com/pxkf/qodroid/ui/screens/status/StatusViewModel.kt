@@ -33,6 +33,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
@@ -242,6 +243,15 @@ class StatusViewModel @Inject constructor(
             // The UI switch is the authority: drop any perflog-start/stop override ADB left behind.
             perfLogRecorder.setSessionOverride(null)
             settingsRepository.setPerfLogAutoStart(on)
+            enableCountersForLog(on)
+        }
+    }
+
+    /** The engine only emits its counters with a non-zero interval; without them the
+     *  log has no guest MIPS, slow-path or MMIO columns. Applies after the VM restarts. */
+    private suspend fun enableCountersForLog(on: Boolean) {
+        if (on && settingsRepository.hengeStatsInterval.first() == 0) {
+            settingsRepository.setHengeStatsInterval(1)
         }
     }
 

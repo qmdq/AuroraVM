@@ -50,6 +50,7 @@ import dagger.hilt.components.SingletonComponent
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import java.io.File
 import java.util.Locale
@@ -479,13 +480,22 @@ class ControlProvider : ContentProvider() {
     private suspend fun handlePerfLog(ep: ControlProviderEntryPoint, on: Boolean): String {
         ep.settingsRepository().setPerfLogAutoStart(on)
         ep.perfLogRecorder().setSessionOverride(on)
+        enableCountersForLog(ep, on)
         return "ok perflog=" + (if (on) "on" else "off")
     }
 
     private suspend fun handlePerfLogAuto(ep: ControlProviderEntryPoint): String {
         ep.settingsRepository().setPerfLogAutoStart(true)
         ep.perfLogRecorder().setSessionOverride(null)
+        enableCountersForLog(ep, true)
         return "ok perflog=auto"
+    }
+
+    /** The log is only useful with the engine's counters on; 1 s is the cheapest interval. */
+    private suspend fun enableCountersForLog(ep: ControlProviderEntryPoint, on: Boolean) {
+        if (on && ep.settingsRepository().hengeStatsInterval.first() == 0) {
+            ep.settingsRepository().setHengeStatsInterval(1)
+        }
     }
 
     private fun perfLogStatus(ep: ControlProviderEntryPoint): String {
