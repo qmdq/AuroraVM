@@ -113,9 +113,6 @@ class SettingsRepository @Inject constructor(
          *  after each I/O instead of sleeping, cutting the wakeup latency that
          *  dominates low-queue-depth random I/O. Costs CPU/heat, so default off. */
         val KEY_QEMU_IO_POLL            = booleanPreferencesKey("qemu_io_poll")
-        /** NVMe inline-io (0027): submit the SQ in the doorbell write and post CQEs in the
-         *  block completion instead of scheduling a BH; one main-loop wakeup less per command. */
-        val KEY_QEMU_NVME_INLINE_IO     = booleanPreferencesKey("qemu_nvme_inline_io")
         val KEY_QEMU_TPM2               = booleanPreferencesKey("qemu_tpm2")
         val KEY_QEMU_NIC_MODEL         = stringPreferencesKey("qemu_nic_model")
         val KEY_QEMU_VGA_MODEL         = stringPreferencesKey("qemu_vga_model")
@@ -390,7 +387,6 @@ class SettingsRepository @Inject constructor(
     /** Busy-poll the disk iothread briefly after I/O for lower random-I/O latency
      *  at the cost of CPU/heat. Default off. */
     val qemuIoPoll           = pref(KEY_QEMU_IO_POLL, false)
-    val qemuNvmeInlineIo     = pref(KEY_QEMU_NVME_INLINE_IO, true)
     val qemuTpm2             = pref(KEY_QEMU_TPM2, false)
     /** Host sound card model, or "none". Backed by the vendored QEMU's AAudio
      *  backend, the only audio path an unprivileged Android app can reach. */
@@ -679,7 +675,6 @@ class SettingsRepository @Inject constructor(
     suspend fun setQemuDiskDiscard(value: String)        = set(KEY_QEMU_DISK_DISCARD, value)
     suspend fun setQemuDiskDetectZeroes(value: String)   = set(KEY_QEMU_DISK_DETECT_ZEROES, value)
     suspend fun setQemuIoPoll(value: Boolean)            = set(KEY_QEMU_IO_POLL, value)
-    suspend fun setQemuNvmeInlineIo(value: Boolean)      = set(KEY_QEMU_NVME_INLINE_IO, value)
     suspend fun setQemuTpm2(value: Boolean)              = set(KEY_QEMU_TPM2, value)
     suspend fun setQemuNicModel(value: String)           = set(KEY_QEMU_NIC_MODEL, value)
     suspend fun setQemuVgaModel(value: String)           = set(KEY_QEMU_VGA_MODEL, value)
@@ -1002,7 +997,6 @@ class SettingsRepository @Inject constructor(
     suspend fun getQemuDiskDiscardSnapshot()      = qemuDiskDiscard.first()
     suspend fun getQemuDiskDetectZeroesSnapshot() = qemuDiskDetectZeroes.first()
     suspend fun getQemuIoPollSnapshot()           = qemuIoPoll.first()
-    suspend fun getQemuNvmeInlineIoSnapshot()     = qemuNvmeInlineIo.first()
     suspend fun getQemuTpm2Snapshot()             = qemuTpm2.first()
     suspend fun getQemuSoundCardSnapshot()        = qemuSoundCard.first()
     suspend fun getQemuNicModelSnapshot()         = qemuNicModel.first()

@@ -116,7 +116,7 @@ private val VALID_ACCELS = setOf("tcg", "henge")
 internal val QEMU_SET_KEYS = setOf(
     "accel", "cpu", "cpus", "ram", "tb", "tcgthread", "cache", "aio",
     "discard", "detectzeroes", "diskif", "diskif2", "isoif", "bind", "gpu", "highmem", "sound",
-    "x11fps", "x11scale", "vmmode", "bootmode", "iopoll", "lowpower", "nvmeinline",
+    "x11fps", "x11scale", "vmmode", "bootmode", "iopoll", "lowpower",
 )
 
 /**
@@ -373,11 +373,6 @@ class ControlProvider : ContentProvider() {
                 "tb" -> repo.setQemuTbSizeMb(value.toIntOrNull() ?: return "error bad-value tb")
                 "tcgthread" -> repo.setQemuTcgThread(value)
                 "cache" -> repo.setQemuDiskCache(value)
-                "nvmeinline" -> when (value.lowercase()) {
-                    "on", "1", "true" -> repo.setQemuNvmeInlineIo(true)
-                    "off", "0", "false" -> repo.setQemuNvmeInlineIo(false)
-                    else -> return "error bad-value nvmeinline"
-                }
                 "aio" -> repo.setQemuDiskAio(value)
                 "discard" -> repo.setQemuDiskDiscard(value)
                 "detectzeroes" -> repo.setQemuDiskDetectZeroes(value)
@@ -426,7 +421,6 @@ class ControlProvider : ContentProvider() {
             )
             append(" discard=").append(repo.getQemuDiskDiscardSnapshot())
             append(" detectzeroes=").append(repo.getQemuDiskDetectZeroesSnapshot())
-            append(" nvmeinline=").append(repo.getQemuNvmeInlineIoSnapshot())
             append(" diskif=").append(repo.getQemuDiskInterfaceSnapshot())
             append(" isoif=").append(repo.getQemuIsoInterfaceSnapshot())
             append(" gpu=").append(repo.getQemuGpuModeSnapshot())

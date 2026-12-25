@@ -385,8 +385,6 @@ data class VmConfig(
     /** Busy-poll the disk iothread briefly after each I/O (QEMU poll-max-ns)
      *  to cut low-queue-depth random-I/O latency. Costs CPU/heat; default off. */
     val ioPollEnabled: Boolean = false,
-    /** NVMe inline-io: fewer main-loop wakeups per command; on = the 0027 fast path. */
-    val nvmeInlineIo: Boolean = true,
     /** Comma list of CPU indexes to pin QEMU (and its vCPU threads) to
      *  ("6,7"); empty = no pinning. Passed to the launcher as
      *  PODROID_BIG_CORES, which calls sched_setaffinity() before exec. */

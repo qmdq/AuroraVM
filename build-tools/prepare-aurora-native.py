@@ -119,8 +119,8 @@ def stage(variant, qemu=None, llvm=None):
         for name, data in sorted(files.items()):
             # The NVMe patches (0018 and 0022) apply during the full QEMU
             # build. The isolated engine-side check does not include NVMe.
-            # 0018/0022/0027 touch QEMU's NVMe device and apply in the full build only.
-            if variant == "page8" and re.match(r"patches/(000[6-9]|0010|001[2-7]|0019|002[013-689])-", name):
+            # 0018/0022 touch QEMU's NVMe device and apply in the full build only.
+            if variant == "page8" and re.match(r"patches/(000[6-9]|0010|001[2-7]|0019|002[013-9])-", name):
                 apply(work, data)
         if llvm is not None:
             manifest["engine_side_static_check_sha256"] = verify_core(work, files, llvm.resolve(strict=True), dest)

@@ -90,10 +90,12 @@ def fat16_file(image, name):
 
 
 def cpu_temp(serial):
-    """Hottest CPU zone from thermalservice (shell may read it; /sys is often locked)."""
-    out = subprocess.check_output(
-        [*adb_shell(serial), "dumpsys thermalservice"], timeout=20).decode(errors="replace")
-    temps = [float(m) for m in re.findall(r"mValue=([0-9.]+), mType=0, mName=CPU", out)]
+    """Hottest real CPU zone in C. thermalservice also reports stale virtual
+    sensors stuck at 93.9 on this MEIZU, so read the kernel zones like the app."""
+    script = ("for z in /sys/class/thermal/thermal_zone*; do t=$(cat $z/type 2>/dev/null); "
+              "case \"$t\" in cpu-*) echo \"$(cat $z/temp 2>/dev/null)\";; esac; done")
+    out = subprocess.check_output([*adb_shell(serial), script], timeout=20)
+    temps = [int(x) / 1000.0 for x in re.findall(rb"\b(\d{4,6})\b", out) if 1000 <= int(x) <= 200000]
     return max(temps) if temps else None
 
 
@@ -126,6 +128,12 @@ def main(serial, iothread, trace, disk="bench.qcow2", label="bench", nvme_opts="
     apk = shell("pm path " + PKG).splitlines()[0].removeprefix("package:")
     engine = apk.rsplit("/", 1)[0] + "/lib/arm64/libqemu-system-aarch64.so"
     shell("run-as " + PKG + " mkdir -p " + BENCHDIR)
+    # Stale NVRAM boot options accumulate across runs and leave the firmware stuck
+    # before its console comes up (measured: run 1 and 2 boot, every later run
+    # black at 800x600). Start every run from the pristine variable store, as
+    # windows_boot.py and the app's ISO boot do.
+    shell("run-as " + PKG + " sh -c 'cd cache && cp ../files/AAVMF_VARS.fd AAVMF_VARS.fd.pad67108864"
+          " && truncate -s 67108864 AAVMF_VARS.fd.pad67108864'")
     fat_data = (ROOT / "out/bench.img").read_bytes()
     subprocess.run(
         [*adb, "shell", "-T",
