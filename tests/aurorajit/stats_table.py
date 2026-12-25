@@ -82,6 +82,11 @@ for line in text:
     elif line.startswith("ijc:"):
         m = re.search(r"fills \d+ \(([0-9.]+)/s\)", line)
         cur["ijc:fills"] = float(m.group(1)) if m else None
+    elif line.startswith("mmio region ") and not line.startswith("mmio region total"):
+        m = re.match(r"mmio region (\S+): reads ([0-9.]+)K/s writes ([0-9.]+)K/s(.*)", line)
+        if m:
+            cur.setdefault("mmio", {})[m.group(1)] = (float(m.group(2)), float(m.group(3)), m.group(4).strip())
+            cur["mmio_total"] = cur.get("mmio_total", 0) + (float(m.group(2)) + float(m.group(3))) * 1e3
     elif re.match(r"\s*S[13]_\d_C[0-9A-F]+_C\d_\d:", line):
         m = re.match(r"\s*(S[13]_\d_C[0-9A-F]+_C\d_\d): (\d+) reads (\d+) writes", line)
         if m:
@@ -115,6 +120,16 @@ for b, i in zip(blocks, irq):
           f"{(b.get('miss:BR/BLR') or 0)/1e3:9.0f}K {(b.get('entries') or 0)/1e6:6.2f}M {b.get('ent:miss%')!s:>5} {b.get('ent:chain%')!s:>6} | "
           f"{(b.get('req:kickall') or 0):>6.0f} {(b.get('req:tlbi') or 0):>5.0f} {(b.get('req:wakes') or 0):>6.0f} {(b.get('req:kickall') or 0):>7.0f} | "
           f"{(b.get('refill:walks') or 0)/1e3:9.0f}K {(b.get('ijc:fills') or 0)/1e3:9.1f}K {('-' if i is None else f'{i:.0f}'):>6}")
+
+if any(b.get("mmio") for b in blocks):
+    print("\nMMIO by region (K/s reads+writes, summed over blocks that reported):")
+    regions = {}
+    for b in blocks:
+        for name, (r, w, tag) in b.get("mmio", {}).items():
+            agg_r, agg_w, tag0, n = regions.get(name, (0.0, 0.0, tag, 0))
+            regions[name] = (agg_r + r, agg_w + w, tag0, n + 1)
+    for name, (r, w, tag, n) in sorted(regions.items(), key=lambda kv: -(kv[1][0] + kv[1][1])):
+        print(f"  {name:<16} reads {r/len(blocks):>7.1f}K/s  writes {w/len(blocks):>7.1f}K/s  ({tag or 'QEMU'})")
 
 print("\nsysreg histogram (reads+writes per second, summed over blocks):")
 agg = {}
