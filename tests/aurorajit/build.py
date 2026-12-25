@@ -13,7 +13,7 @@ if os.environ.get("AURORA_BENCH") == "v8":
     VARIANTS = {"henge": 0, "qalign": 14, "request": 15}
 if os.environ.get("AURORA_BENCH") == "chain":
     OUT = ROOT / "build/bench-chain"
-    VARIANTS = {"r0023": 23, "r0024": 24}
+    VARIANTS = {"r0024": 24, "r0025": 25}
 spec = importlib.util.spec_from_file_location("recipe", ROOT / "build-tools/prepare-aurora-native.py")
 recipe = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(recipe)

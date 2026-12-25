@@ -1,0 +1,54 @@
+--- a/accel/henge/engine/core/dispatch.c
++++ b/accel/henge/engine/core/dispatch.c
+@@ -1595,6 +1595,21 @@ static void print_stats(HvCpu *cpu, int force) {
+                 RATE(slow_kind[8]) / 1e3, RATE(slow_kind[9]) / 1e3, RATE(slow_kind[10]) / 1e3);
+         fprintf(stderr, "  ijc fills into: empty %.0fK/s, live other salt %.0fK/s, dead salt %.0fK/s, same salt %.0fK/s\n",
+                 RATE(fill_kind[0]) / 1e3, RATE(fill_kind[1]) / 1e3, RATE(fill_kind[3]) / 1e3, RATE(fill_kind[2]) / 1e3);
++        { /* Which MMIO region the slow accesses went to: engine-owned devices
++             (the GIC) are cheap, the QEMU catch-all is a device-model round trip. */
++            uint64_t total = 0;
++            for (int i = 0; i < m->nmmio; i++) {
++                HvMmio *d = &m->mmio[i];
++                uint64_t r = d->reads - d->reads_prev, w = d->writes - d->writes_prev;
++                d->reads_prev = d->reads, d->writes_prev = d->writes;
++                if (!r && !w) continue;
++                total += r + w;
++                fprintf(stderr, "  mmio region %s: reads %.0fK/s writes %.0fK/s%s\n", d->name ? d->name : "?",
++                        r / dt / 1e3, w / dt / 1e3, d->self_locked ? " (engine)" : "");
++            }
++            if (total)
++                fprintf(stderr, "  mmio region total: %.0fK/s\n", total / dt / 1e3);
++        }
+         fprintf(stderr, "  light fills into: empty %.0fK/s, live other salt %.0fK/s, dead salt %.0fK/s, same salt %.0fK/s\n",
+                 RATE(light_kind[0]) / 1e3, RATE(light_kind[1]) / 1e3, RATE(light_kind[3]) / 1e3, RATE(light_kind[2]) / 1e3);
+         fprintf(stderr, "  misses at: RET %.0fK/s, BR/BLR %.0fK/s, B/BL %.0fK/s, conditional %.0fK/s, MSR %.0fK/s, other %.0fK/s, unknown %.0fK/s\n",
+--- a/accel/henge/engine/core/machine.c
++++ b/accel/henge/engine/core/machine.c
+@@ -574,6 +574,7 @@ int hv_phys_read(HvMachine *m, uint64_t pa, void *buf, unsigned len) {
+     }
+     HvMmio *d = hv_mmio_lookup(m, pa);
+     if (!d || len > 8) return -1;
++    if (m->stats_interval) d->reads++;
+     if (!d->self_locked) hv_dev_lock(m);
+     uint64_t v = d->read ? d->read(d->opaque, pa - d->pa, len) : 0;
+     if (!d->self_locked) hv_dev_unlock(m);
+@@ -617,6 +618,7 @@ int hv_phys_write(HvMachine *m, uint64_t pa, const void *buf, unsigned len) {
+     }
+     HvMmio *d = hv_mmio_lookup(m, pa);
+     if (!d || len > 8) return -1;
++    if (m->stats_interval) d->writes++;
+     uint64_t v = 0;
+     memcpy(&v, buf, len);
+     if (m->log >= 3)
+--- a/accel/henge/engine/core/machine.h
++++ b/accel/henge/engine/core/machine.h
+@@ -56,6 +56,9 @@ typedef struct HvMmio {
+     void (*write)(void *opaque, uint64_t off, uint64_t val, unsigned size);
+     const char *name;
+     int self_locked;     /* the device takes its own lock (the GIC): no device lock around it */
++    /* --stats only: accesses since boot, and the counts at the previous
++       print, for per-region rates. Plain increments from the vCPU threads. */
++    uint64_t reads, writes, reads_prev, writes_prev;
+ } HvMmio;
+ 
+ typedef struct HvBlock {

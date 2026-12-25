@@ -106,4 +106,18 @@ aurora_counter:
     ret
 aurora_counter_end:
 .size aurora_counter, .-aurora_counter
+
+.p2align 2
+.global aurora_tpidr, aurora_tpidr_end
+.type aurora_tpidr,%function
+aurora_tpidr:
+    mrs x3, tpidr_el0
+1:  add x3, x3, #1
+    subs x1, x1, #1
+    b.ne 1b
+    msr tpidr_el0, x3
+    mrs x0, tpidr_el0
+    ret
+aurora_tpidr_end:
+.size aurora_tpidr, .-aurora_tpidr
 .section .note.GNU-stack,"",%progbits

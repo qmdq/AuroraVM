@@ -29,6 +29,8 @@ extern uint64_t aurora_pairload(uint64_t, uint64_t, uint64_t);
 extern uint64_t aurora_vec_load(uint64_t, uint64_t, uint64_t);
 extern uint64_t aurora_counter(uint64_t, uint64_t, uint64_t);
 extern const unsigned char aurora_counter_end[];
+extern uint64_t aurora_tpidr(uint64_t, uint64_t, uint64_t);
+extern const unsigned char aurora_tpidr_end[];
 extern const unsigned char aurora_compute_end[], aurora_memory_end[], aurora_straight_end[], aurora_load_end[], aurora_pageend_end[], aurora_pairload_end[], aurora_vec_load_end[];
 
 /* Standalone harness only: QEMU's optional shadow-GIC instrumentation is absent.
@@ -234,6 +236,7 @@ int main(int argc, char **argv) {
     uint64_t n = argc>2 ? strtoull(argv[2],NULL,10) : 1000000;
     int kicks=!strcmp(mode,"kicks");
     int counter=!strcmp(mode,"counter");
+    int tpidr=!strcmp(mode,"tpidr");
     if (kicks) mode="compute";
     int profile = argc>3 && !strcmp(argv[3],"profile");
     int stats = argc>3 && !strcmp(argv[3],"stats");
@@ -241,9 +244,9 @@ int main(int argc, char **argv) {
     int count=smp&&argc>3?atoi(argv[3]):2;
     int pair=!strcmp(mode,"pair-boundary"),vec=!strcmp(mode,"vec-boundary"),pageend=!strcmp(mode,"pageend"),narrow=!strcmp(mode,"narrow"),narrow_boundary=!strcmp(mode,"narrow-boundary");
     int mem = !strcmp(mode,"memory")||!strcmp(mode,"smp-memory"), straight = !strcmp(mode,"straight"), boundary = !strcmp(mode,"boundary")||validate||pair||vec||narrow_boundary;
-    if ((!mem && !straight && !boundary && !smp && !pageend && !narrow && !counter && strcmp(mode,"compute")) || !n || n>1000000000 || (boundary && n>100000) || (smp&&(count<2||count>8||count>HV_MAX_CPUS))) return 2;
-    Fixture fn = counter ? aurora_counter : narrow||narrow_boundary ? aurora_narrow : mem ? aurora_memory : straight ? aurora_straight : pair ? aurora_pairload : vec ? aurora_vec_load : boundary ? aurora_load : pageend ? aurora_pageend : aurora_compute;
-    const unsigned char *end = counter ? aurora_counter_end : narrow||narrow_boundary ? aurora_narrow_end : mem ? aurora_memory_end : straight ? aurora_straight_end : pair ? aurora_pairload_end : vec ? aurora_vec_load_end : boundary ? aurora_load_end : pageend ? aurora_pageend_end : aurora_compute_end;
+    if ((!mem && !straight && !boundary && !smp && !pageend && !narrow && !counter && !tpidr && strcmp(mode,"compute")) || !n || n>1000000000 || (boundary && n>100000) || (smp&&(count<2||count>8||count>HV_MAX_CPUS))) return 2;
+    Fixture fn = counter ? aurora_counter : tpidr ? aurora_tpidr : narrow||narrow_boundary ? aurora_narrow : mem ? aurora_memory : straight ? aurora_straight : pair ? aurora_pairload : vec ? aurora_vec_load : boundary ? aurora_load : pageend ? aurora_pageend : aurora_compute;
+    const unsigned char *end = counter ? aurora_counter_end : tpidr ? aurora_tpidr_end : narrow||narrow_boundary ? aurora_narrow_end : mem ? aurora_memory_end : straight ? aurora_straight_end : pair ? aurora_pairload_end : vec ? aurora_vec_load_end : boundary ? aurora_load_end : pageend ? aurora_pageend_end : aurora_compute_end;
     size_t bytes = (uintptr_t)end-(uintptr_t)fn;
     HvMachine *m=calloc(1,sizeof *m);
     HvCpu *cpu=calloc(1,sizeof *cpu);
@@ -297,6 +300,21 @@ int main(int argc, char **argv) {
         printf("{\"mode\":\"counter\",\"iterations\":%"PRIu64",\"first\":%"PRIu64",\"last\":%"PRIu64",\"mrs_helpers\":%"PRIu64",\"correct\":true,\"split\":true}\n",
                n, first, last, m->stats.helper[HV_OP_MRS]);
         return 0;
+    }
+    if (tpidr) {
+        /* TPIDR_EL0 lives in the CPU struct: both directions are plain loads
+           and stores from the translated code, never MRS/MSR helper exits. */
+        m->stats_interval = 1;
+        cpu->el = 1;
+        uint64_t mrs0 = m->stats.helper[HV_OP_MRS], msr0 = m->stats.helper[HV_OP_MSR];
+        cpu->tpidr_el0 = 100;
+        cpu->pc = CODE; cpu->x[30] = STOP; cpu->x[1] = n;
+        int rc = hv_run(cpu);
+        uint64_t mrs = m->stats.helper[HV_OP_MRS] - mrs0, msr = m->stats.helper[HV_OP_MSR] - msr0;
+        int ok = rc == HV_EXIT_HALT && cpu->pc == STOP && cpu->x[0] == 100 + n && !mrs && !msr;
+        printf("{\"mode\":\"tpidr\",\"iterations\":%"PRIu64",\"value\":%"PRIu64",\"mrs_helpers\":%"PRIu64",\"msr_helpers\":%"PRIu64",\"correct\":%s,\"split\":true}\n",
+               n, cpu->x[0], mrs, msr, ok ? "true" : "false");
+        return ok ? 0 : 45;
     }
     if(kicks) return validate_kicks(m,cpu);
     if(validate) return validate_mmu(m,cpu,data);
