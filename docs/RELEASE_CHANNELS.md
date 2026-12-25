@@ -14,9 +14,14 @@ installs over a stable one with `adb install -r` (and back again) without
 
 ## Rules
 
-- `auroraChannel` / `auroraEngineRev` in `app/build.gradle.kts` and the patch
-  selector regex in `build-tools/prepare-aurora-native.py` are the only
-  differences between the two branches.
+- `auroraChannel` / `auroraEngineRev` in `app/build.gradle.kts` and the set of
+  engine patches present in `build-tools/aurorajit/` are the only differences
+  between the two branches.
+- `prepare-aurora-native.py` stages every `*.patch` in `build-tools/aurorajit/`
+  into the full QEMU build. Its `page8` regex only selects patches for the
+  isolated engine-side compile check, so it cannot keep a patch out of the
+  engine. Stable therefore must not carry the patch file at all; test adds it,
+  and the merge back to stable brings it along.
 - Engine patches are selected when the native engine is built, not when the
   APK is assembled. After switching branches, run
   `build-tools/build-wsl-native.sh` before `assembleDebug`, otherwise the APK

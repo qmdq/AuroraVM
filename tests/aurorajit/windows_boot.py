@@ -15,6 +15,7 @@ p.add_argument("--ram", type=int, default=2048)
 p.add_argument("--cores", type=int, default=2)
 p.add_argument("--interval", type=int, default=8)
 p.add_argument("--tcg", action="store_true")
+p.add_argument("--stats",action="store_true",help="Enable henge,stats=1 so the engine prints its counters")
 p.add_argument("--require-ready",action="store_true",help="Stop when the WinPE marker appears, fail on timeout")
 a = p.parse_args()
 if min(a.seconds,a.cores,a.ram,a.interval)<1:
@@ -53,7 +54,7 @@ for filename, target in (("AAVMF_CODE.fd","code.fd"),("AAVMF_VARS.fd","vars.fd")
     push(assets/filename,target)
 shell(f"cd {folder} && truncate -s 67108864 code.fd vars.fd")
 cmd=["./qemu","-no-user-config","-nodefaults","-M","virt,gic-version=3,its=off,virtualization=off,acpi=on",
-     "-accel","tcg" if a.tcg else "henge","-cpu","cortex-a53","-smp",str(a.cores),"-m",str(a.ram),
+     "-accel","tcg" if a.tcg else ("henge,stats=1" if a.stats else "henge"),"-cpu","cortex-a53","-smp",str(a.cores),"-m",str(a.ram),
      "-L",".","-drive","if=pflash,unit=0,format=raw,readonly=on,file=code.fd",
      "-drive","if=pflash,unit=1,format=raw,file=vars.fd","-device","ramfb","-display","none",
      "-device","qemu-xhci,id=usb","-device","usb-kbd,bus=usb.0","-nic","none",
