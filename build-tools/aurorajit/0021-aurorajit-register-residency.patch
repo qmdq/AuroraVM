@@ -1,0 +1,192 @@
+--- a/accel/henge/engine/core/machine.h
++++ b/accel/henge/engine/core/machine.h
+@@ -150,6 +150,8 @@
+     uint64_t syncs, sync_ticks;        /* TLBI acks waited for, and host ticks spent waiting */
+     uint64_t dev_waits, dev_wait_ticks; /* device lock taken while another CPU held it */
+     uint64_t tr_waits, tr_wait_ticks;   /* translation lock likewise */
++    uint64_t regmap_regions, regmap_insns, regmap_fills, regmap_writes;
++    uint64_t regmap_old_fills, regmap_old_writes; /* baseline for the same emitted regions */
+     uint64_t words_inline, words_ool, words_pool; /* translated code size by part */
+     uint64_t refills;
+     uint64_t ijc_light;       /* branch-cache misses resolved without the dispatcher (hv_ijc_resolve) */         /* TLB misses filled by the light path (hv_tlb_refill) */
+@@ -292,6 +294,7 @@
+ 
+     /* Immutable after initialization, before any vCPU starts. */
+     int fast_dispatch;
++    int register_residency;
+     int trace_irq_decisions;
+     HvJitRegion jit;
+     HvAdpf *aurora_adpf;
+--- a/accel/henge/engine/core/machine.c
++++ b/accel/henge/engine/core/machine.c
+@@ -53,6 +53,8 @@
+ }
+ 
+ static int init_rest(HvMachine *m) {
++    const char *regmap = getenv("HV_AURORA_REGMAP");
++    m->register_residency = regmap && !strcmp(regmap, "1");
+     const char *fast_dispatch = getenv("HV_AURORA_DISPATCH");
+     const char *irq_trace = getenv("HV_IRQTRACE");
+     m->fast_dispatch = fast_dispatch && !strcmp(fast_dispatch, "1");
+--- a/accel/henge/engine/core/dispatch.c
++++ b/accel/henge/engine/core/dispatch.c
+@@ -298,7 +298,7 @@
+ }
+ 
+ static void aot_init(HvMachine *m) {
+-    if (m->aot_on) return;
++    if (m->register_residency || m->aot_on) return;
+     const char *dump = getenv("HV_AOT_DUMP");
+     const char *load = getenv("HV_AOT_LOAD");
+     if ((!dump || !*dump) && (!load || !*load)) { m->aot_on = -1; return; }
+@@ -744,7 +744,8 @@
+     /* Translate without the lock, into this thread's buffer... */
+     HvBlock nb = {.va = va, .pa = pa, .flags = flags, .gen = gen, .ram = ram, .pg = pg, .ram_epoch = ram->epoch, .maker = cpu->index + 1, .jit_gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)};
+     /* Same-process replay: identical VA and guest bytes seen before this flush. */
+-    if (!m->aot_tab) aot_mem_init(m);
++    /* Keep the experiment isolated from baseline AOT snapshots. */
++    if (!m->register_residency && !m->aot_tab) aot_mem_init(m);
+     int have_emit = 0;
+     if (m->aot_mem_cap) {
+         static int audit = -1;
+@@ -1354,6 +1355,13 @@
+     HvStats *s = &m->stats;
+ #define RATE(f) ((double)(s->f - last.f) / dt)
+     hv_tiered_stats(m->tiered);
++    if (m->register_residency) {
++#define REGMAP_COUNT(field) ((unsigned long long)__atomic_load_n(&s->regmap_##field, __ATOMIC_RELAXED))
++        fprintf(stderr, "aurora-regmap: regions=%llu translated=%llu fills=%llu writes=%llu baseline_fills=%llu baseline_writes=%llu\n",
++                REGMAP_COUNT(regions), REGMAP_COUNT(insns), REGMAP_COUNT(fills),
++                REGMAP_COUNT(writes), REGMAP_COUNT(old_fills), REGMAP_COUNT(old_writes));
++#undef REGMAP_COUNT
++    }
+     fprintf(stderr, "aurora-jit: deferred=%llu reacquired=%llu late_reuse=%llu duplicate=%llu\n",
+             (unsigned long long)__atomic_load_n(&m->aurora_compile_deferred, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&m->aurora_compile_reused, __ATOMIC_RELAXED),
+--- a/accel/henge/engine/core/translate.c
++++ b/accel/henge/engine/core/translate.c
+@@ -622,6 +622,103 @@
+     }
+     unspill(e, regs, n);
+ }
++
++/* Borrow only the registers the block ABI already reserves as scratch.
++   Keep a canonical memory slot for each guest register at region boundaries. */
++enum { REGMAP_MAX_INSNS = 16, REGMAP_SLOTS = 3 };
++#define REGMAP_GPRS ((1u << 6) | (1u << 7) | (1u << 15) | (1u << 18) | (1u << 28))
++
++static int regmap_fields(uint32_t insn, uint32_t *fields, int *read_dest) {
++    *read_dest = 0;
++    switch (insn & 0x1f800000u) {
++    case 0x11000000u: /* ADD/SUB immediate, with or without NZCV update */
++        *fields = HV_FIELD_RD | HV_FIELD_RN;
++        break;
++    case 0x12800000u: /* MOVN/Z/K; W writes zero-extend in the mapped X register */
++        if (((insn >> 29) & 3u) == 1 || (!(insn >> 31) && (insn & (1u << 22)))) return 0;
++        *fields = HV_FIELD_RD;
++        *read_dest = ((insn >> 29) & 3u) == 3;
++        break;
++    default:
++        return 0;
++    }
++    /* SP and XZR encodings stay on the regular path. The classifier also
++       gates any encodings Henge does not support on this entry path. */
++    return hv_field_reg(insn, 0) != 31 &&
++           (!(*fields & HV_FIELD_RN) || hv_field_reg(insn, 1) != 31) &&
++           hv_classify(insn) == HV_INSN_COPY;
++}
++
++static void regmap_note(Emit *e, unsigned insns, unsigned fills, unsigned writes,
++                        unsigned original_fills, unsigned original_writes) {
++    HvStats *s = &e->m->stats;
++    __atomic_fetch_add(&s->regmap_regions, 1, __ATOMIC_RELAXED);
++    __atomic_fetch_add(&s->regmap_insns, insns, __ATOMIC_RELAXED);
++    __atomic_fetch_add(&s->regmap_fills, fills, __ATOMIC_RELAXED);
++    __atomic_fetch_add(&s->regmap_writes, writes, __ATOMIC_RELAXED);
++    __atomic_fetch_add(&s->regmap_old_fills, original_fills, __ATOMIC_RELAXED);
++    __atomic_fetch_add(&s->regmap_old_writes, original_writes, __ATOMIC_RELAXED);
++}
++
++/* Nonfaulting straight-line regions only. A guest value is loaded only if
++   used before its first write. Write dirty state back before the next exit,
++   helper, or instruction that can fault. LDR/STR do not change NZCV. */
++static unsigned translate_resident(Emit *e, const uint32_t *code, unsigned span, uint64_t pc) {
++    static const uint8_t scratch[REGMAP_SLOTS] = {6, 7, 15};
++    uint32_t raw[REGMAP_MAX_INSNS], fields[REGMAP_MAX_INSNS];
++    uint32_t mapped = 0, live_in = 0, dirty = 0;
++    unsigned n = 0, old_fills = 0, old_writes = 0;
++
++    if (span > REGMAP_MAX_INSNS) span = REGMAP_MAX_INSNS;
++    for (; n < span; n++) {
++        uint64_t at = pc + 4ull * n;
++        if (n && (at == e->m->stop_pc || at == e->m->stop_pc2)) break;
++        uint32_t insn = code[n], operand_fields;
++        int read_dest;
++        if (!regmap_fields(insn, &operand_fields, &read_dest)) break;
++        uint32_t dest = (1u << hv_field_reg(insn, 0)) & REGMAP_GPRS;
++        uint32_t reads = read_dest ? dest : 0;
++        if (operand_fields & HV_FIELD_RN) reads |= (1u << hv_field_reg(insn, 1)) & REGMAP_GPRS;
++        if (!n && !(reads | dest)) return 0;
++        uint32_t requested = mapped | reads | dest;
++        if (__builtin_popcount(requested) > REGMAP_SLOTS) break;
++        raw[n] = insn;
++        fields[n] = operand_fields;
++        mapped = requested;
++        live_in |= reads & ~dirty;
++        dirty |= dest;
++        old_fills += __builtin_popcount(reads);
++        old_writes += !!dest;
++    }
++    unsigned fills = __builtin_popcount(live_in), writes = __builtin_popcount(dirty);
++    if (n < 2 || fills + writes >= old_fills + old_writes) return 0;
++
++    uint8_t host[31];
++    uint32_t registers = mapped;
++    for (unsigned k = 0; registers; k++) {
++        unsigned guest = __builtin_ctz(registers);
++        registers &= registers - 1;
++        host[guest] = scratch[k];
++        if (live_in & (1u << guest)) put(e, LDR_X(host[guest], 28, HV_CPU_X(guest)));
++    }
++    for (unsigned i = 0; i < n; i++) {
++        uint32_t out = raw[i];
++        for (unsigned f = 0; f <= 1; f++) {
++            if (!(fields[i] & (1u << f))) continue;
++            unsigned guest = hv_field_reg(raw[i], f);
++            if (mapped & (1u << guest)) out = hv_field_set(out, f, host[guest]);
++        }
++        put(e, out);
++    }
++    while (dirty) {
++        unsigned guest = __builtin_ctz(dirty);
++        dirty &= dirty - 1;
++        put(e, STR_X(host[guest], 28, HV_CPU_X(guest)));
++    }
++    if (e->m->stats_interval) regmap_note(e, n, fills, writes, old_fills, old_writes);
++    return n;
++}
++
+ 
+ /* Write a translation-time constant to guest register rd (31 is XZR here). */
+ static void put_const_to(Emit *e, int rd, uint64_t value) {
+@@ -2244,6 +2341,20 @@
+         e->cur_i = i;
+         e->u_prev = e->u_live, e->u_live = 0;
+         uint32_t n0 = e->n;
++        if (m->register_residency && e->nogroup && !hv_knob[HV_K_TEST3] && max - i >= 2) {
++            unsigned done = translate_resident(e, code + i, max - i, pc);
++            if (done) {
++                if (m->stats_interval) {
++                    m->stats.kind_insns[HV_INSN_COPY] += done;
++                    m->stats.kind_words[HV_INSN_COPY] += e->n - n0;
++                }
++                i += done;
++                e->cur_i = i - 1;
++                e->cur_pc = b->va + 4ull * e->cur_i;
++                if (e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS) break;
++                continue;
++            }
++        }
+         ended = translate_one(e, code[i], pc);
+         if (m->stats_interval) {
+             HvInsnKind k = hv_classify(code[i]);

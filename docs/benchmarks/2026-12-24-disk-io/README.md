@@ -80,3 +80,32 @@ Java 与 Native 之间无磁盘数据复制（QEMU 是独立进程，非 JNI）�
 2. virtio-blk + IOThread（需确认 Windows 客机 virtio 驱动）对比 NVMe 主循环。
 3. aio=native + cache=none 在 F2FS 上的 A/B（当前 threads+writeback）。
 4. Henge Fastmem/多级 TLB（内存链路本轮未动，等磁盘链路收敛后按同一方法论测）。
+
+## 2026-12-24 晚：NVMe IOThread 补丁实测（新增）
+
+给 QEMU 11.1.3 的 NVMe 设备模型加了可选 `iothread=` 属性
+（`build-tools/aurorajit/0018-aurora-nvme-iothread.patch`）：
+块设备后端挂到 IOThread 的 AioContext，IO 队列的 SQ 处理、块完成和 CQE
+投递离开主事件循环；管理队列和设备状态仍留在主循环。实现要点：
+
+- IO 队列 BH 建在 IOThread 上，管理队列 BH 留在主循环；块完成跨上下文时
+  回跳到队列所属上下文（`nvme_enqueue_completion_bh`）。
+- CQ head doorbell 延迟到 IOThread 处理，避免与 CQE 投递竞争。
+- reset/exit/migration 前 drain + quiesce IOThread，再释放队列。
+- IOThread 上的 BH **不能**带 `mem_reentrancy_guard`：否则 BH 运行期间
+  vCPU 的 NVMe doorbell 写会被 QEMU 重入保护丢弃
+  （`Blocked re-entrant IO on MemoryRegion: nvme`），表现为客户机 IO 超时。
+
+实测（MEIZU 21，WinPE，2 vCPU/1024 MiB，NVMe + 2 GiB qcow2 测试盘，
+同一 diskbench.exe，`tests/aurorajit/windows_bench.py`）：
+
+| 配置 | 顺序写 | 顺序读 | 4K 随机写 | 4K 随机读 | 随机读 avg/P95/P99 |
+|---|---:|---:|---:|---:|---|
+| 主循环（对照，同引擎 8a85a662e3） | 566 MB/s | 525 MB/s | 6 MB/s | 7 MB/s | 446/809/1426 µs |
+| NVMe + IOThread（同引擎） | 208 MB/s | 597 MB/s | 4 MB/s | 4 MB/s | 923/1314/1774 µs |
+
+顺序读写两次运行波动可达 ±50%（温控/Page Cache），4K 随机相对稳定。
+结论：**Henge 的 Windows 客户机固定使用 INTx**（`-M virt,its=off`，
+引擎验证过的中断路径），IOThread 发中断仍要拿 BQL，4K 随机没有收益，
+延迟反而变差；补丁保留（MSI-X 客户机可用），但应用默认不给 NVMe
+挂 iothread。NVMe 4K 的主要瓶颈仍是 QCOW2 overlay 的 COW 放大。

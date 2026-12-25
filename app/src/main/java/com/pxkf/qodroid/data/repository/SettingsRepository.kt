@@ -113,6 +113,7 @@ class SettingsRepository @Inject constructor(
          *  after each I/O instead of sleeping, cutting the wakeup latency that
          *  dominates low-queue-depth random I/O. Costs CPU/heat, so default off. */
         val KEY_QEMU_IO_POLL            = booleanPreferencesKey("qemu_io_poll")
+        val KEY_QEMU_TPM2               = booleanPreferencesKey("qemu_tpm2")
         val KEY_QEMU_NIC_MODEL         = stringPreferencesKey("qemu_nic_model")
         val KEY_QEMU_VGA_MODEL         = stringPreferencesKey("qemu_vga_model")
         val KEY_QEMU_GPU_MODE          = stringPreferencesKey("qemu_gpu_mode")
@@ -124,6 +125,7 @@ class SettingsRepository @Inject constructor(
         val KEY_QEMU_DNS               = stringPreferencesKey("qemu_dns")
         val KEY_QEMU_TIME_SYNC         = booleanPreferencesKey("qemu_time_sync")
         val KEY_QEMU_ACCEL             = stringPreferencesKey("qemu_accel")
+        private val KEY_HENGE_TIERED_JIT = booleanPreferencesKey("henge_tiered_jit")
         /** HengE counter interval in seconds: 0 = off, 1/2/5 = enabled. */
         val KEY_HENGE_STATS_INTERVAL   = intPreferencesKey("henge_stats_interval")
         val KEY_QEMU_HIGHMEM           = booleanPreferencesKey("qemu_highmem")
@@ -301,10 +303,13 @@ class SettingsRepository @Inject constructor(
         }
     }
 
-    private fun <T> pref(key: Preferences.Key<T>, default: T): Flow<T> =
+    private fun <T> pref(key: Preferences.Key<T>): Flow<T?> =
         context.dataStore.data
             .catch { e -> if (e is IOException) emit(emptyPreferences()) else throw e }
-            .map { it[key] ?: default }
+            .map { it[key] }
+
+    private fun <T> pref(key: Preferences.Key<T>, default: T): Flow<T> =
+        pref(key).map { it ?: default }
 
     private suspend fun <T> set(key: Preferences.Key<T>, value: T) =
         context.dataStore.edit { it[key] = value }
@@ -376,6 +381,7 @@ class SettingsRepository @Inject constructor(
     /** Busy-poll the disk iothread briefly after I/O for lower random-I/O latency
      *  at the cost of CPU/heat. Default off. */
     val qemuIoPoll           = pref(KEY_QEMU_IO_POLL, false)
+    val qemuTpm2             = pref(KEY_QEMU_TPM2, false)
     /** Host sound card model, or "none". Backed by the vendored QEMU's AAudio
      *  backend, the only audio path an unprivileged Android app can reach. */
     // usb-audio, not virtio-sound and not none: neither guest kernel ships a
@@ -418,6 +424,7 @@ class SettingsRepository @Inject constructor(
      * henge also reaches ~79% of the host's own single-core score.
      */
     val qemuAccel            = pref(KEY_QEMU_ACCEL, "henge")
+    internal val hengeTieredJit = pref(KEY_HENGE_TIERED_JIT)
     /** 0 keeps the engine counters off; 1/2/5 emits a stats block that often. */
     val hengeStatsInterval   = pref(KEY_HENGE_STATS_INTERVAL, 0)
     val qemuHighmem          = pref(KEY_QEMU_HIGHMEM, true)
@@ -659,6 +666,7 @@ class SettingsRepository @Inject constructor(
     suspend fun setQemuDiskDiscard(value: String)        = set(KEY_QEMU_DISK_DISCARD, value)
     suspend fun setQemuDiskDetectZeroes(value: String)   = set(KEY_QEMU_DISK_DETECT_ZEROES, value)
     suspend fun setQemuIoPoll(value: Boolean)            = set(KEY_QEMU_IO_POLL, value)
+    suspend fun setQemuTpm2(value: Boolean)              = set(KEY_QEMU_TPM2, value)
     suspend fun setQemuNicModel(value: String)           = set(KEY_QEMU_NIC_MODEL, value)
     suspend fun setQemuVgaModel(value: String)           = set(KEY_QEMU_VGA_MODEL, value)
     suspend fun setQemuGpuMode(value: String)             = set(KEY_QEMU_GPU_MODE, value)
@@ -669,6 +677,7 @@ class SettingsRepository @Inject constructor(
     suspend fun setQemuDns(value: String)                 = set(KEY_QEMU_DNS, value)
     suspend fun setQemuTimeSync(value: Boolean)           = set(KEY_QEMU_TIME_SYNC, value)
     suspend fun setQemuAccel(value: String)               = set(KEY_QEMU_ACCEL, value)
+    internal suspend fun setHengeTieredJit(value: Boolean) = set(KEY_HENGE_TIERED_JIT, value)
     suspend fun setHengeStatsInterval(value: Int)        = set(KEY_HENGE_STATS_INTERVAL, value.coerceIn(0, 60))
     suspend fun setQemuTbSizeMb(value: Int)              = set(KEY_QEMU_TB_SIZE_MB, value)
     suspend fun setQemuHighmem(value: Boolean)           = set(KEY_QEMU_HIGHMEM, value)
@@ -976,6 +985,7 @@ class SettingsRepository @Inject constructor(
     suspend fun getQemuDiskDiscardSnapshot()      = qemuDiskDiscard.first()
     suspend fun getQemuDiskDetectZeroesSnapshot() = qemuDiskDetectZeroes.first()
     suspend fun getQemuIoPollSnapshot()           = qemuIoPoll.first()
+    suspend fun getQemuTpm2Snapshot()             = qemuTpm2.first()
     suspend fun getQemuSoundCardSnapshot()        = qemuSoundCard.first()
     suspend fun getQemuNicModelSnapshot()         = qemuNicModel.first()
     suspend fun getQemuVgaModelSnapshot()         = qemuVgaModel.first()

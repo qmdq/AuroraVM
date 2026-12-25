@@ -12,12 +12,14 @@ import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.util.concurrent.TimeUnit
 
-/** One software TPM identity for the lab desktop and its verified RAW copy. */
+/** A software TPM identity for a lab desktop or a separate Windows installer disk. */
 internal class DesktopLabTpm private constructor(
     private val helper: java.lang.Process,
     private val state: File,
     private val binding: File,
     private val socket: File,
+    private val installDisk: File?,
+    private val diskIdentity: String?,
 ) : Closeable {
     companion object {
         private const val ID = "desktopTpm"
@@ -36,13 +38,26 @@ internal class DesktopLabTpm private constructor(
             bindingFile(context).exists() ||
                 Files.exists(stateDir(context).toPath(), LinkOption.NOFOLLOW_LINKS)
 
-        fun start(context: Context): DesktopLabTpm {
+        private fun identity(disk: File): String {
+            val info = Os.lstat(disk.path)
+            check(OsConstants.S_ISREG(info.st_mode) && disk.canWrite()) {
+                "The TPM 2.0 installer disk must be a writable regular file"
+            }
+            return "${info.st_dev}:${info.st_ino}"
+        }
+
+        fun start(context: Context, installDisk: File? = null): DesktopLabTpm {
             check(isPackaged(context)) { "The AuroraJIT APK is missing its swtpm TPM 2.0 backend" }
-            val state = stateDir(context)
-            val binding = bindingFile(context)
+            val suffix = if (installDisk == null) "desktop" else "setup-iso"
+            val state = File(context.noBackupFilesDir, "$suffix-tpm2")
+            val binding = File(context.filesDir, "win11/$suffix-tpm2.bound")
+            val diskIdentity = installDisk?.let(::identity)
             val permanent = File(state, "tpm2-00.permall")
+            if (diskIdentity != null && binding.exists() && binding.readText().trim() != diskIdentity) {
+                throw IOException("The installer disk does not match its TPM 2.0 identity")
+            }
             if (binding.exists() && (!permanent.isFile || permanent.length() == 0L)) {
-                throw IOException("Desktop TPM 2.0 state is missing. Restore the matching TPM state to boot.")
+                throw IOException("TPM 2.0 state is missing. Restore the matching TPM state to boot.")
             }
             if (!state.mkdir() && !state.isDirectory) throw IOException("Cannot open desktop TPM 2.0 state")
             if (Files.isSymbolicLink(state.toPath())) throw IOException("Invalid desktop TPM 2.0 state directory")
@@ -59,7 +74,7 @@ internal class DesktopLabTpm private constructor(
                     executable(context).path, "socket", "--tpm2",
                     "--tpmstate", "dir=${state.path},mode=0600,lock",
                     "--ctrl", "type=unixio,path=${socket.path},mode=0600,terminate",
-                ).redirectErrorStream(true).redirectOutput(File(context.cacheDir, "desktop-tpm.log"))
+                ).redirectErrorStream(true).redirectOutput(File(context.cacheDir, "$suffix-tpm.log"))
                 builder.environment()["LD_LIBRARY_PATH"] = context.applicationInfo.nativeLibraryDir
                 val process = builder.start()
                 child = process
@@ -69,12 +84,12 @@ internal class DesktopLabTpm private constructor(
                         val info = Os.lstat(socket.path)
                         if (OsConstants.S_ISSOCK(info.st_mode) && info.st_uid == AndroidProcess.myUid() &&
                             (info.st_mode and 511) == 384) { // 0600
-                            return DesktopLabTpm(process, state, binding, socket)
+                            return DesktopLabTpm(process, state, binding, socket, installDisk, diskIdentity)
                         }
                     }
                     Thread.sleep(25)
                 }
-                throw IOException("swtpm did not create its private control socket. See desktop-tpm.log.")
+                throw IOException("swtpm did not create its private control socket. See $suffix-tpm.log.")
             } catch (e: Exception) {
                 child?.let(::stop)
                 socket.delete()
@@ -113,7 +128,7 @@ internal class DesktopLabTpm private constructor(
             "-S",
             "-chardev", "socket,id=$CHR,path=${socket.path}",
             "-tpmdev", "emulator,id=$ID,chardev=$CHR",
-            "-device", "$MODEL,tpmdev=$ID",
+            "-device", "$MODEL,tpmdev=$ID,ppi=on",
         )
     }
 
@@ -129,7 +144,15 @@ internal class DesktopLabTpm private constructor(
         check(matched && helper.isAlive) { "QEMU did not attach the desktop TPM 2.0 device" }
         val permanent = File(state, "tpm2-00.permall")
         check(permanent.isFile && permanent.length() > 0) { "swtpm did not initialize persistent TPM 2.0 state" }
-        binding.createNewFile()
+        if (installDisk == null) {
+            binding.createNewFile()
+        } else {
+            check(diskIdentity == identity(installDisk)) { "The installer disk changed while starting TPM 2.0" }
+            if (binding.createNewFile()) {
+                binding.writeText("$diskIdentity\n")
+            }
+            check(binding.readText().trim() == diskIdentity) { "The installer disk does not match its TPM 2.0 state" }
+        }
         check(qmp.execute("cont").getOrThrow().has("return")) { "QEMU did not resume after TPM verification" }
     }
 

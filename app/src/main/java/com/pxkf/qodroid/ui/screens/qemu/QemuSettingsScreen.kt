@@ -87,8 +87,11 @@ fun QemuSettingsScreen(
     val tcgThread by viewModel.tcgThread.collectAsStateWithLifecycle()
     val tbSizeMb by viewModel.tbSizeMb.collectAsStateWithLifecycle()
     val qemuAccel by viewModel.qemuAccel.collectAsStateWithLifecycle()
+    val hengeTieredJit by viewModel.hengeTieredJit.collectAsStateWithLifecycle()
+    val hengeTieredJitSupported by viewModel.hengeTieredJitSupported.collectAsStateWithLifecycle()
     val highmem by viewModel.highmem.collectAsStateWithLifecycle()
     val ioPoll by viewModel.ioPoll.collectAsStateWithLifecycle()
+    val tpm2 by viewModel.tpm2.collectAsStateWithLifecycle()
     val qemuDns by viewModel.qemuDns.collectAsStateWithLifecycle()
     val qemuTimeSync by viewModel.qemuTimeSync.collectAsStateWithLifecycle()
     val ramMb by viewModel.ramMb.collectAsStateWithLifecycle()
@@ -310,6 +313,15 @@ fun QemuSettingsScreen(
                     onChange = viewModel::setIoPoll,
                 )
             }
+            if (vmArch == VmArch.ARM64 && vmMode == VmMode.WINDOWS) {
+                item {
+                    ToggleRow(
+                        label = stringResource(R.string.qemu_tpm2),
+                        checked = tpm2,
+                        onChange = viewModel::setTpm2,
+                    )
+                }
+            }
 
             // ── Network ──
             item { PodroidSectionLabel(stringResource(R.string.qemu_section_network)) }
@@ -389,6 +401,21 @@ fun QemuSettingsScreen(
                     value = effectiveAccel,
                     onClick = { editingField = EditingField.Accelerator },
                 )
+            }
+            if (hengeAccel && hengeTieredJitSupported) {
+                item {
+                    ToggleRow(
+                        label = stringResource(R.string.qemu_henge_tiered_jit),
+                        checked = hengeTieredJit,
+                        onChange = viewModel::setHengeTieredJit,
+                    )
+                    Text(
+                        text = stringResource(R.string.qemu_henge_tiered_jit_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = PodroidTokens.Spacing.XS),
+                    )
+                }
             }
             // TCG-only knobs: the henge accelerator runs its own JIT and never
             // receives -accel tcg, so thread/tb-size have no effect there. Showing

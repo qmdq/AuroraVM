@@ -21,6 +21,8 @@ import java.util.concurrent.ConcurrentHashMap
  */
 object QemuCapabilities {
 
+    internal const val HENGE_TIERED_JIT_ENV = "HV_AURORA_TIERED_JIT"
+
     /** Same names `QemuEngine` launches; kept here so the probe is self-contained. */
     private const val QEMU_AARCH64_NAME = "libqemu-system-aarch64.so"
     private const val QEMU_X86_64_NAME = "libqemu-system-x86_64.so"
@@ -35,6 +37,7 @@ object QemuCapabilities {
         "aio=native was specified, but is not supported in this build"
 
     private val nativeAioCache = ConcurrentHashMap<String, Boolean>()
+    private val hengeTieredJitCache = ConcurrentHashMap<String, Boolean>()
 
     /** The QEMU executable backing [arch]. */
     fun executableFor(context: Context, arch: VmArch): File = File(
@@ -55,6 +58,11 @@ object QemuCapabilities {
 
     fun supportsNativeAio(context: Context, arch: VmArch): Boolean =
         supportsNativeAio(executableFor(context, arch))
+
+    internal fun supportsHengeTieredJit(binary: File): Boolean =
+        hengeTieredJitCache.getOrPut("${binary.absolutePath}@${binary.length()}") {
+            runCatching { containsAscii(binary, HENGE_TIERED_JIT_ENV) }.getOrDefault(false)
+        }
 
     /** Streaming substring search over a binary, so a 78 MB .so never lands in RAM. */
     private fun containsAscii(file: File, marker: String): Boolean {

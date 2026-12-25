@@ -1,0 +1,142 @@
+--- a/accel/henge/engine/core/machine.h
++++ b/accel/henge/engine/core/machine.h
+@@ -290,6 +290,9 @@
+     HvMmio mmio[HV_MAX_MMIO];
+     int nmmio;
+ 
++    /* Immutable after initialization, before any vCPU starts. */
++    int fast_dispatch;
++    int trace_irq_decisions;
+     HvJitRegion jit;
+     HvAdpf *aurora_adpf;
+     HvBlock *hash[HV_BLOCK_HASH];
+--- a/accel/henge/engine/core/machine.c
++++ b/accel/henge/engine/core/machine.c
+@@ -52,6 +52,11 @@
+ }
+ 
+ static int init_rest(HvMachine *m) {
++    const char *fast_dispatch = getenv("HV_AURORA_DISPATCH");
++    const char *irq_trace = getenv("HV_IRQTRACE");
++    m->fast_dispatch = fast_dispatch && !strcmp(fast_dispatch, "1");
++    m->trace_irq_decisions = !m->fast_dispatch ||
++                             (irq_trace && *irq_trace && *irq_trace != '0');
+     /* LSE on by default: the standalone engine implements ARMv8.1 atomics and
+        always has, so its behaviour must not change. A host that owns the ID
+        registers lowers this to whatever it advertises. */
+--- a/accel/henge/engine/core/dispatch.h
++++ b/accel/henge/engine/core/dispatch.h
+@@ -15,6 +15,7 @@
+ 
+ void hv_enter(HvCpu *cpu, void *block);
++void hv_enter_fast(HvCpu *cpu, void *block);
+ /* While hv_run runs, the host FPCR/FPSR hold the guest's; these move them in and out. */
+ void hv_fp_enter(HvCpu *cpu);
+ void hv_fp_leave(HvCpu *cpu);
+ 
+--- a/accel/henge/engine/core/dispatch.c
++++ b/accel/henge/engine/core/dispatch.c
+@@ -2075,7 +2075,10 @@
+                     fprintf(stderr, "blk-enter: pc=%llx sp=%llx spsel=%u\n",
+                             (unsigned long long)cpu->pc, (unsigned long long)cpu->sp, cpu->spsel);
+             }
+-            hv_enter(cpu, b->code);
++            if (m->fast_dispatch)
++                hv_enter_fast(cpu, b->code);
++            else
++                hv_enter(cpu, b->code);
+             if (batch.start_ns) {
+                 if (cpu->exit_reason == HV_EXIT_WFI || cpu->exit_reason == HV_EXIT_FLUSH) {
+                     hv_adpf_batch_cancel(&batch);
+--- a/accel/henge/engine/core/exception.c
++++ b/accel/henge/engine/core/exception.c
+@@ -313,22 +313,23 @@
+ 
+ int hv_check_interrupts(HvCpu *cpu) {
+     HvMachine *m = cpu->m;
+-    HvPerCpu *p = cpu->pc_state;
+-    (void)m;
+     int l0 = hv_irq_line(cpu, 0), l1 = hv_irq_line(cpu, 1);
+     int line = (l0 ? 1 : 0) | (l1 ? 2 : 0);
+     if (l1 && !(cpu->daif & HV_PSTATE_F)) {
+-        hv_irqtrace(cpu, HV_IT_DECIDE, cpu->pc, cpu->daif, line, 1);
++        if (m->trace_irq_decisions)
++            hv_irqtrace(cpu, HV_IT_DECIDE, cpu->pc, cpu->daif, line, 1);
+         hv_take_exception(cpu, HV_EXC_FIQ, 0, 0, 0, cpu->pc);
+         return 1;
+     }
+     if (l0 && !(cpu->daif & HV_PSTATE_I)) {
+-        hv_irqtrace(cpu, HV_IT_DECIDE, cpu->pc, cpu->daif, line, 1);
++        if (m->trace_irq_decisions)
++            hv_irqtrace(cpu, HV_IT_DECIDE, cpu->pc, cpu->daif, line, 1);
+         if (cpu->index < 8) hv_irq_injected[cpu->index]++;
+         hv_take_exception(cpu, HV_EXC_IRQ, 0, 0, 0, cpu->pc);
+         return 1;
+     }
+-    hv_irqtrace(cpu, HV_IT_DECIDE, cpu->pc, cpu->daif, line, 0);
++    if (m->trace_irq_decisions)
++        hv_irqtrace(cpu, HV_IT_DECIDE, cpu->pc, cpu->daif, line, 0);
+     /* 停顿探针：线在、但引擎没投递时，把引擎自己的 daif/el 打出来
+        （QEMU 的 env->cpsr 只在 seam 同步，不能代表引擎当前掩码）。 */
+     if (line) {
+--- a/accel/henge/engine/host/enter_elf.S
++++ b/accel/henge/engine/host/enter_elf.S
+@@ -37,6 +37,7 @@
+     .text
+     .p2align 2
+     .globl hv_enter
++    .globl hv_enter_fast
+     .globl hv_exit
+     .globl hv_helper_entry
+     .globl hv_helper_thunk
+@@ -126,7 +127,7 @@
+     ldp x29, x30, [x28, #232]
+ .endm
+ 
+-hv_enter:
++.macro SAVE_HOST_FRAME
+     stp x29, x30, [sp, #-176]!
+     stp x19, x20, [sp, #16]
+     stp x21, x22, [sp, #32]
+@@ -137,12 +138,9 @@
+     stp d10, d11, [sp, #112]
+     stp d12, d13, [sp, #128]
+     stp d14, d15, [sp, #144]
+-    str x1, [sp, #160]
+-
+-    mov x28, x0
+-    LOAD_FLAGS_FP
+-    LOAD_X1_X30
+-    ldr x15, [sp, #160]
++.endm
++
++.macro ENTER_GUEST
+     // From here the SP register holds the guest's SP (a guest address: nothing
+     // may push onto it). The host's is kept in the HvCpu until the block leaves.
+     mov x0, sp
+@@ -154,6 +152,25 @@
+     // invalidation are done, but this core must not run what it fetched before.
+     isb
+     br x15
++.endm
++
++hv_enter:
++    SAVE_HOST_FRAME
++    str x1, [sp, #160]
++    mov x28, x0
++    LOAD_FLAGS_FP
++    LOAD_X1_X30
++    ldr x15, [sp, #160]
++    ENTER_GUEST
++
++hv_enter_fast:
++    SAVE_HOST_FRAME
++    // x15 is reserved by the translator and neither load macro writes it.
++    mov x15, x1
++    mov x28, x0
++    LOAD_FLAGS_FP
++    LOAD_X1_X30
++    ENTER_GUEST
+ 
+ hv_exit:
+     // x0, x1 and pc are already in the HvCpu. Back to the host's stack first.

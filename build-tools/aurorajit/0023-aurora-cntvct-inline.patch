@@ -1,0 +1,89 @@
+--- a/accel/henge/engine/core/translate.c	2026-12-25 22:24:44.522090700 +0800
++++ b/accel/henge/engine/core/translate.c	2026-12-25 22:39:34.611316000 +0800
+@@ -7,6 +7,7 @@
+ #include "memop.h"
+ #include "mmu.h"
+ #include "operands.h"
++#include "sysreg.h"
+ 
+ /* A block has two parts. The hot part is the code that runs every time: the translated
+    instructions. The cold part is what hardly ever does: exits not chained yet, memory slow
+@@ -1754,16 +1755,19 @@
+     return 0;
+ }
+ 
+-/* The guest's counter is the host's mach_absolute_time (CNTVOFF is 0): the
+-   counter register the commpage names plus the commpage's offset, read the way
+-   libsystem does. EL0 reads check CNTKCTL_EL1's enables and trap through the
+-   helper when they are off. */
+-#define COMMPAGE_TIMEBASE_OFFSET 0xfffffc088ull
+-#define COMMPAGE_TIMEBASE_TYPE   0xfffffc090ull
++/* The guest's counter is the engine's 24 MHz domain: the host CNTVCT_EL0,
++   scaled from CNTFRQ_EL0 (19.2 MHz -> x5/4), minus CNTVOFF. The old commpage
++   path was macOS-only; on Linux/Android the common timer reads now stay in
++   the block instead of calling the MRS helper. EL0 reads keep the CNTKCTL
++   check and trap through the helper when the access is disabled. */
+ static int translate_counter(Emit *e, uint32_t insn, uint64_t pc, int physical) {
+-    static int type = -1;
+-    if (type < 0) type = *(volatile uint8_t *)(uintptr_t)COMMPAGE_TIMEBASE_TYPE;
+-    if (type == 0) return 0; /* the kernel's own path: leave it to the helper */
++    uint64_t frq = hv_host_cntfrq();
++    int scale125 = frq == 19200000ull;
++    uint64_t mult = 1;
++    if (!scale125 && frq != 24000000ull) {
++        if (!frq) frq = 24000000ull;
++        mult = (24000000ull << 32) / frq;
++    }
+     int rt = insn & 0x1f;
+     if (rt == 31) return 1;
+     if (!(e->flags & HV_BLOCK_EL1)) {
+@@ -1773,13 +1777,28 @@
+     }
+     uint32_t slow = e->nool - 1;
+     int el0 = !(e->flags & HV_BLOCK_EL1);
+-    int r = is_stolen(rt) ? 15 : rt;
+-    if (type == 1) put(e, 0xd5033fdfu);                                  /* isb; then CNTVCT_EL0 */
+-    put(e, (type == 1 ? 0xd53be040u : type == 2 ? 0xd53be0c0u : 0xd53cfac0u) | (uint32_t)r);
+-    put_lit(e, 6, COMMPAGE_TIMEBASE_OFFSET);
+-    put(e, LDR_X(6, 6, 0));
+-    put(e, ADD_LSL(r, r, 6, 0));
+-    if (r != rt) put(e, STR_X(r, 28, slot_of(rt)));
++    put(e, 0xd5033fdfu);                                    /* isb; then CNTVCT_EL0 */
++    put(e, 0xd53be04fu);                                    /* mrs x15, cntvct_el0 */
++    if (scale125) {
++        put(e, 0xd28000a7u);                                /* movz x7, #5 */
++        put(e, 0x9b077defu);                                /* mul x15, x15, x7 */
++        put(e, 0xd342fdefu);                                /* lsr x15, x15, #2 */
++    } else if (mult != 1) {
++        put(e, 0xd2800000u | (uint32_t)(mult & 0xffff) << 5 | 7u);
++        put(e, 0xf2a00000u | (uint32_t)((mult >> 16) & 0xffff) << 5 | 7u);
++        put(e, 0xf2c00000u | (uint32_t)((mult >> 32) & 0xffff) << 5 | 7u);
++        if (mult >> 48) {
++            put(e, 0xf2e00000u | (uint32_t)((mult >> 48) & 0xffff) << 5 | 7u);
++        }
++        put(e, 0xaa0f03e6u);                                /* mov x6, x15 */
++        put(e, 0x9b077defu);                                /* mul x15, x15, x7 */
++        put(e, 0x9bc77cc6u);                                /* umulh x6, x6, x7 */
++        put(e, 0xd360fdefu);                                /* lsr x15, x15, #32 */
++        put(e, 0xd3607cc6u);                                /* lsl x6, x6, #32 */
++        put(e, 0xaa0601efu);                                /* orr x15, x15, x6 */
++    }
++    if (is_stolen(rt)) put(e, STR_X(15, 28, slot_of(rt)));
++    else put(e, MOV_X(rt, 15));
+     if (el0) e->ool[slow].join = e->n;
+     return 1;
+ }
+--- a/accel/henge/engine/core/sysreg.h	2026-12-25 22:24:44.527097300 +0800
++++ b/accel/henge/engine/core/sysreg.h	2026-12-25 22:24:54.803098300 +0800
+@@ -14,6 +14,11 @@
+ /* The guest's counter (CNTPCT): host mach_absolute_time, which runs at 24 MHz. */
+ uint64_t hv_counter(void);
+ 
++/* The host counter's CNTFRQ_EL0 (19.2 MHz on this port). Used at translation
++   time to pick the inline CNTVCT scaling; a frequency the translator cannot
++   scale keeps the MRS helper. */
++uint64_t hv_host_cntfrq(void);
++
+ /* counter() converted into the guest's CNTFRQ domain, before the epoch is
+    subtracted.  Takes the CPU rather than the machine so this header stays
+    free of machine.h (which is where HvMachine is defined).  The host uses it

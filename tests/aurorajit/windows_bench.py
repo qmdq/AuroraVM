@@ -88,7 +88,7 @@ def fat16_file(image, name):
     return None
 
 
-def main(serial):
+def main(serial, iothread, trace):
     adb = ["adb", "-s", serial]
     out = ROOT / "build" / "windows" / ("bench-" + time.strftime("%Y%m%d-%H%M%S"))
     out.mkdir(parents=True, exist_ok=True)
@@ -105,6 +105,14 @@ def main(serial):
          "run-as " + PKG + " sh -c 'base64 -d > " + BENCHDIR + "/avm-bench.img'"],
         input=base64.encodebytes(fat_data), check=True)
     print(shell("run-as " + PKG + " sha256sum " + BENCHDIR + "/avm-bench.img"), flush=True)
+    # vvfat exposes the whole directory, so the guest runs the exe from here.
+    exe_data = (ROOT / "out/diskbench.exe").read_bytes()
+    subprocess.run(
+        [*adb, "shell", "-T",
+         "run-as " + PKG + " sh -c 'base64 -d > " + BENCHDIR + "/diskbench.exe'"],
+        input=base64.encodebytes(exe_data), check=True)
+    print(shell("run-as " + PKG + " sha256sum " + BENCHDIR + "/diskbench.exe"), flush=True)
+    nvme = "nvme,drive=benchdisk,serial=bench"
     cmd = [engine, "-no-user-config", "-nodefaults", "-M",
            "virt,gic-version=3,its=off,virtualization=off,acpi=on",
            "-accel", "henge", "-cpu", "cortex-a53", "-smp", "2", "-m", "1024",
@@ -120,11 +128,16 @@ def main(serial):
            "-device", "qemu-xhci,id=benchusb",
            "-device", "usb-storage,drive=benchmedia,bus=benchusb.0",
            "-drive", "if=none,id=benchdisk,format=qcow2,file=win11/bench.qcow2",
-           "-device", "nvme,drive=benchdisk,serial=bench",
+           *(["-object", "iothread,id=iothread0"] if iothread else []),
+           *(["-device", nvme + ",iothread=iothread0"] if iothread
+             else ["-device", nvme]),
            "-qmp", "stdio", "-serial", "file:win11/bench/serial.log"]
+    if trace:
+        cmd += ["--trace", "enable=pci_nvme*"]
     start = time.monotonic()
     remote = "run-as " + PKG + " sh -c " + shlex.quote(
-        "cd files && HV_JIT_SPLIT=1 timeout -k 3 600 " + shlex.join(cmd))
+        "cd files && HV_JIT_SPLIT=1 timeout -k 3 600 " + shlex.join(cmd) +
+        " 2>win11/bench/qemu.err")
     proc = subprocess.Popen(
         [*adb, "shell", "-T", remote],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -191,13 +204,15 @@ def main(serial):
 
     apk = shell("pm path " + PKG).splitlines()[0].removeprefix("package:")
     imgtool = apk.rsplit("/", 1)[0] + "/lib/arm64/libqemu-img.so"
-    shell(f"run-as {PKG} {imgtool} dd if=files/win11/bench.qcow2 "
+    # qemu-img dd treats the input as raw unless the format is given, which
+    # would read the qcow2 container header instead of guest sector 0.
+    shell(f"run-as {PKG} {imgtool} dd -f qcow2 if=files/win11/bench.qcow2 "
           f"of=files/win11/bench/result.bin bs=512 count=1")
     result_raw = subprocess.check_output(
         [*adb, "exec-out", "run-as", PKG, "cat", "files/win11/bench/result.bin"], timeout=30)
     result = result_raw.decode(errors="replace")
     result = result[:result.rfind("}") + 1] if "}" in result else result
-    print(result, flush=True)
+    print(result.encode("ascii", "replace").decode("ascii"), flush=True)
     (out / "result.json").write_text(result or "", encoding="utf-8")
     print(out, flush=True)
 
@@ -205,4 +220,9 @@ def main(serial):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("serial")
-    main(p.parse_args().serial)
+    p.add_argument("--iothread", action="store_true",
+                   help="attach the benchmark NVMe disk to a dedicated iothread")
+    p.add_argument("--trace", action="store_true",
+                   help="enable pci_nvme* QEMU trace events in qemu.err")
+    args = p.parse_args()
+    main(args.serial, args.iothread, args.trace)

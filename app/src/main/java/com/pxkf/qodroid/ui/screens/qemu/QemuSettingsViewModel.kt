@@ -3,7 +3,9 @@ package com.pxkf.qodroid.ui.screens.qemu
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.pxkf.qodroid.BuildConfig
 import com.pxkf.qodroid.data.repository.SettingsRepository
+import com.pxkf.qodroid.engine.HengeDebugConfig
 import com.pxkf.qodroid.engine.LinuxBootMode
 import com.pxkf.qodroid.engine.QemuCapabilities
 import com.pxkf.qodroid.engine.VmArch
@@ -76,9 +78,25 @@ class QemuSettingsViewModel @Inject constructor(
         .stateIn(viewModelScope, SharingStarted.Eagerly, true)
     val qemuAccel: StateFlow<String> = settingsRepository.qemuAccel
         .stateIn(viewModelScope, SharingStarted.Eagerly, "tcg")
+    val hengeTieredJitSupported: StateFlow<Boolean> = settingsRepository.vmArch
+        .map { arch ->
+            arch == VmArch.ARM64 && withContext(Dispatchers.IO) {
+                QemuCapabilities.supportsHengeTieredJit(QemuCapabilities.executableFor(context, arch))
+            }
+        }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+    val hengeTieredJit: StateFlow<Boolean> = settingsRepository.hengeTieredJit
+        .map { enabled ->
+            enabled ?: (BuildConfig.DEBUG && withContext(Dispatchers.IO) {
+                HengeDebugConfig.read(context).env[QemuCapabilities.HENGE_TIERED_JIT_ENV] == "1"
+            })
+        }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
     val highmem: StateFlow<Boolean> = settingsRepository.qemuHighmem
         .stateIn(viewModelScope, SharingStarted.Eagerly, true)
     val ioPoll: StateFlow<Boolean> = settingsRepository.qemuIoPoll
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+    val tpm2: StateFlow<Boolean> = settingsRepository.qemuTpm2
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
     val ramMb: StateFlow<Int> = settingsRepository.vmRamMb
         .stateIn(viewModelScope, SharingStarted.Eagerly, 512)
@@ -109,8 +127,10 @@ class QemuSettingsViewModel @Inject constructor(
     fun setQemuDns(v: String) = viewModelScope.launch { settingsRepository.setQemuDns(v) }
     fun setQemuTimeSync(v: Boolean) = viewModelScope.launch { settingsRepository.setQemuTimeSync(v) }
     fun setQemuAccel(v: String) = viewModelScope.launch { settingsRepository.setQemuAccel(v) }
+    fun setHengeTieredJit(v: Boolean) = viewModelScope.launch { settingsRepository.setHengeTieredJit(v) }
     fun setHighmem(v: Boolean) = viewModelScope.launch { settingsRepository.setQemuHighmem(v) }
     fun setIoPoll(v: Boolean) = viewModelScope.launch { settingsRepository.setQemuIoPoll(v) }
+    fun setTpm2(v: Boolean) = viewModelScope.launch { settingsRepository.setQemuTpm2(v) }
     fun setSoundCard(v: String) = viewModelScope.launch { settingsRepository.setQemuSoundCard(v) }
     fun setBindCores(v: String) = viewModelScope.launch { settingsRepository.setQemuBindCores(v) }
 }

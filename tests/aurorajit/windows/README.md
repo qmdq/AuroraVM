@@ -85,3 +85,11 @@ adb -s $serial shell content call --uri content://com.pxkf.qodroid.aurorajit.con
 ```
 
 QEMU 会在启动客户机前核对 TPM 设备绑定。备份启用 TPM 的 Windows 时，同时保存系统盘、实验包中的 `no_backup/desktop-tpm2` 和 `files/win11/desktop-tpm2.bound`。启用 BitLocker 时保存恢复密钥。TPM 与 UEFI Secure Boot 是独立功能。
+
+原版 ARM64 ISO 的独立安装测试使用实验包私有目录下的 `win11/setup-iso.raw`。选用该磁盘启动时，应用自动挂载 TPM 2.0。也可以从项目根目录用已有的空白测试盘和只读 ISO 启动诊断：
+
+```powershell
+python -B tests/aurorajit/windows_setup_diag.py $serial iso --tpm
+```
+
+测试盘的 TPM 永久状态位于 `no_backup/setup-iso-tpm2`，磁盘绑定位于 `files/win11/setup-iso-tpm2.bound`。诊断脚本使用单独的 `setup-iso-tpm-vars.fd`，TPM 身份与桌面实验机各自保存。已有绑定时，磁盘路径被替换或 TPM 永久状态丢失都会中止启动。

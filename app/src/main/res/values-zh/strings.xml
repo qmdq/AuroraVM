@@ -987,6 +987,7 @@
     <string name="qemu_disk_discard">丢弃（Discard）</string>
     <string name="qemu_disk_detect_zeroes">零值检测</string>
     <string name="qemu_io_poll">低延迟 I/O（轮询）</string>
+    <string name="qemu_tpm2">TPM 2.0 设备</string>
     <string name="qemu_nic_model">网卡型号</string>
     <string name="qemu_dns">客户机 DNS</string>
     <string name="qemu_dns_auto">系统默认</string>
@@ -1007,6 +1008,8 @@
     <string name="qemu_accel">加速器</string>
     <string name="qemu_accel_tcg">tcg（稳定）</string>
     <string name="qemu_accel_henge">henge（快速，仅 ARM64）</string>
+    <string name="qemu_henge_tiered_jit">异步分层 JIT（实验）</string>
+    <string name="qemu_henge_tiered_jit_hint">在后台优化热点代码。下次启动虚拟机时生效。</string>
     <string name="qemu_bind_cores">绑定 CPU 核心</string>
     <string name="qemu_bind_cores_none">不绑定</string>
     <string name="qemu_bind_cores_big">选大核</string>

@@ -1,0 +1,572 @@
+--- a/accel/henge/engine/core/machine.h
++++ b/accel/henge/engine/core/machine.h
+@@ -295,6 +295,7 @@
+     int trace_irq_decisions;
+     HvJitRegion jit;
+     HvAdpf *aurora_adpf;
++    struct HvTiered *tiered;
+     HvBlock *hash[HV_BLOCK_HASH];
+     /* Advisory, bounded compile ownership for cold blocks. Never a guest lock. */
+     uint8_t aurora_compile_claim[256];
+--- a/accel/henge/engine/core/machine.c
++++ b/accel/henge/engine/core/machine.c
+@@ -8,6 +8,7 @@
+ 
+ #include "mmu.h"
+ #include "sysreg.h"
++#include "tiered.h"
+ 
+ extern void hv_exit(void);
+ extern void hv_helper_entry(void);
+@@ -122,6 +123,7 @@
+         pthread_mutex_init(&p->req_mu, NULL);
+     }
+     m->aurora_adpf = hv_adpf_create(HV_MAX_CPUS);
++    m->tiered = hv_tiered_start();
+     return 0;
+ }
+ 
+@@ -317,6 +319,7 @@
+ }
+ 
+ void hv_machine_free(HvMachine *m) {
++    hv_tiered_stop(m->tiered);
+     hv_adpf_destroy(m->aurora_adpf);
+     hv_aot_file_close(m);
+     pthread_rwlock_destroy(&m->aot_rw);
+--- a/accel/henge/engine/core/dispatch.c
++++ b/accel/henge/engine/core/dispatch.c
+@@ -1,4 +1,5 @@
+ #include "dispatch.h"
++#include "tiered.h"
+ 
+ #include <mach/mach.h>
+ #include <mach/mach_time.h>
+@@ -1352,6 +1353,7 @@
+     double dt = (double)(now - last_t) / 24e6;
+     HvStats *s = &m->stats;
+ #define RATE(f) ((double)(s->f - last.f) / dt)
++    hv_tiered_stats(m->tiered);
+     fprintf(stderr, "aurora-jit: deferred=%llu reacquired=%llu late_reuse=%llu duplicate=%llu\n",
+             (unsigned long long)__atomic_load_n(&m->aurora_compile_deferred, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&m->aurora_compile_reused, __ATOMIC_RELAXED),
+@@ -2075,10 +2077,13 @@
+                     fprintf(stderr, "blk-enter: pc=%llx sp=%llx spsel=%u\n",
+                             (unsigned long long)cpu->pc, (unsigned long long)cpu->sp, cpu->spsel);
+             }
++            uint32_t *entry = b->code;
++            if (m->tiered && !one)
++                entry = hv_tiered_entry(cpu, b, code, avail);
+             if (m->fast_dispatch)
+-                hv_enter_fast(cpu, b->code);
++                hv_enter_fast(cpu, entry);
+             else
+-                hv_enter(cpu, b->code);
++                hv_enter(cpu, entry);
+             if (batch.start_ns) {
+                 if (cpu->exit_reason == HV_EXIT_WFI || cpu->exit_reason == HV_EXIT_FLUSH) {
+                     hv_adpf_batch_cancel(&batch);
+--- a/accel/henge/meson.build
++++ b/accel/henge/meson.build
+@@ -50,6 +50,7 @@
+       'engine/core/operands.c',
+       'engine/core/sysreg.c',
+       'engine/core/translate.c',
++      'engine/core/tiered.c',
+       # 复原基线、未接管：见 engine/devices/gicv3.c 头部注释
+       'engine/devices/gicv3.c',
+       'engine/host/jit_region_linux.c',
+--- /dev/null
++++ b/accel/henge/engine/core/tiered.h
+@@ -0,0 +1,16 @@
++#ifndef AURORA_HENGE_TIERED_H
++#define AURORA_HENGE_TIERED_H
++
++#include <stdint.h>
++
++struct HvBlock;
++struct HvCpu;
++typedef struct HvTiered HvTiered;
++
++HvTiered *hv_tiered_start(void);
++void hv_tiered_stop(HvTiered *tiered);
++uint32_t *hv_tiered_entry(struct HvCpu *cpu, const struct HvBlock *base,
++                         const uint32_t *guest_code, uint32_t available);
++void hv_tiered_stats(HvTiered *tiered);
++
++#endif
+--- /dev/null
++++ b/accel/henge/engine/core/tiered.c
+@@ -0,0 +1,472 @@
++#include "tiered.h"
++
++#include <mach/mach_time.h>
++#include <limits.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#include "machine.h"
++
++enum {
++    TIER_WORKERS = 2,
++    TIER_JOBS = 32,
++    TIER_LOCAL_SLOTS = 64,
++    TIER_GUEST_WORDS = 32,
++    TIER_HOST_WORDS = 10 * TIER_GUEST_WORDS + 32,
++    TIER_ONE_HITS = 64,
++    TIER_TWO_HITS = 512,
++    TIER_POLL_MASK = 31,
++};
++
++typedef struct TierInput {
++    uint64_t pc;
++    unsigned tier, baseline_words, count;
++    uint32_t guest[TIER_GUEST_WORDS];
++} TierInput;
++
++typedef struct TierImage {
++    unsigned count;
++    uint32_t words[TIER_HOST_WORDS];
++} TierImage;
++
++typedef enum TierPhase {
++    TIER_EMPTY, TIER_QUEUED, TIER_WORKING, TIER_READY, TIER_DONE,
++} TierPhase;
++
++typedef struct TierJob {
++    const HvBlock *baseline;
++    uint32_t generation;
++    TierPhase phase;
++    TierInput input;
++    TierImage image;
++    uint32_t *published;
++    unsigned published_words;
++} TierJob;
++
++typedef struct TierLocal {
++    const HvBlock *baseline;
++    uint32_t generation;
++    unsigned hits, completed, required;
++    uint32_t *entry;
++} TierLocal;
++
++typedef struct TierStats {
++    uint64_t queued[2], emitted[2], published[2], rejected, stale, ticks;
++} TierStats;
++
++struct HvTiered {
++    pthread_mutex_t mu;
++    pthread_cond_t cv;
++    pthread_t workers[TIER_WORKERS];
++    unsigned worker_count;
++    int stop;
++    TierJob jobs[TIER_JOBS];
++    TierLocal profiles[HV_MAX_CPUS][TIER_LOCAL_SLOTS];
++    TierStats stats;
++};
++
++/* Only directly mapped registers. In particular x18 belongs to Android,
++   x28 to HvCpu, and x6/x7/x15 are translator scratch registers. */
++static int tier_gpr(unsigned reg)
++{
++    return reg != 6 && reg != 7 && reg != 15 && reg != 18 && reg != 28 && reg != 31;
++}
++
++static int tier_add_sub(uint32_t insn)
++{
++    return (insn & 0x1f800000u) == 0x11000000u &&
++           tier_gpr(insn & 31) && tier_gpr((insn >> 5) & 31);
++}
++
++static int tier_copy(uint32_t insn)
++{
++    if (tier_add_sub(insn)) {
++        return 1;
++    }
++    if ((insn & 0x1f800000u) == 0x12800000u) { /* MOVN, MOVZ, MOVK */
++        return ((insn >> 29) & 3) != 1 &&
++               ((insn >> 31) || !(insn & (1u << 22))) && tier_gpr(insn & 31);
++    }
++    return 0;
++}
++
++/* Fold two adjacent non-flag-setting 64-bit in-place updates. Keeping the
++   original pair on overflow avoids introducing a shifted immediate. */
++static uint32_t tier_fold(uint32_t first, uint32_t second)
++{
++    const uint32_t immediate = 0xfffu << 10;
++    unsigned dest = first & 31;
++    if (!tier_add_sub(first) || (first & 0xa0400000u) != 0x80000000u ||
++        ((first >> 5) & 31) != dest || (first & ~immediate) != (second & ~immediate)) {
++        return 0;
++    }
++    unsigned amount = ((first & immediate) >> 10) + ((second & immediate) >> 10);
++    return amount <= 4095 ? (first & ~immediate) | (amount << 10) : 0;
++}
++
++static void emit_word(TierImage *image, uint32_t insn)
++{
++    image->words[image->count++] = insn;
++}
++
++/* The regular hv_exit ABI expects guest x0/x1 saved and the next guest PC
++   stored in HvCpu. Absolute guest VAs are data, never host branch targets. */
++static void emit_exit(TierImage *image, uint64_t pc)
++{
++    emit_word(image, 0xa9000780u);  /* stp x0, x1, [x28] */
++    emit_word(image, 0xd2800000u | ((uint32_t)(pc & 0xffff) << 5));
++    for (unsigned part = 1; part < 4; part++) {
++        uint32_t imm = (pc >> (16 * part)) & 0xffff;
++        if (imm) {
++            emit_word(image, 0xf2800000u | (part << 21) | (imm << 5));
++        }
++    }
++    emit_word(image, 0xf9000380u | (HV_CPU_PC / 8) << 10);
++    emit_word(image, 0xf9400381u | (HV_CPU_EXIT / 8) << 10);
++    emit_word(image, 0xd61f0020u);  /* br x1 */
++}
++
++static uint64_t branch_target(uint64_t pc, uint32_t field, unsigned bits)
++{
++    uint64_t sign = UINT64_C(1) << (bits - 1);
++    return pc + (((field ^ sign) - sign) << 2);
++}
++
++static unsigned emit_inverse_cond(TierImage *image, uint32_t insn)
++{
++    unsigned at = image->count;
++    emit_word(image, (insn & 0xff00000fu) ^ 1u);
++    return at;
++}
++
++static void target_here(TierImage *image, unsigned at)
++{
++    image->words[at] |= (image->count - at) << 5;
++}
++
++/* Unroll a simple same-page backedge once. A kick between the copies takes
++   the original backedge through the dispatcher while preserving NZCV. */
++static void emit_loop(TierImage *image, uint32_t insn, uint64_t entry, uint64_t next)
++{
++    unsigned body_words = image->count;
++    unsigned first_fallthrough = emit_inverse_cond(image, insn);
++    emit_word(image, 0xb940038fu | (HV_CPU_EXIT_REQ / 4) << 10); /* ldr w15, [x28, #exit_req] */
++    unsigned run_second = image->count;
++    emit_word(image, 0x3400000fu); /* cbz w15, second copy */
++    emit_exit(image, entry);
++    target_here(image, run_second);
++    memcpy(&image->words[image->count], image->words, body_words * sizeof(uint32_t));
++    image->count += body_words;
++    unsigned second_fallthrough = emit_inverse_cond(image, insn);
++    emit_exit(image, entry);
++    target_here(image, first_fallthrough);
++    target_here(image, second_fallthrough);
++    emit_exit(image, next);
++}
++
++/* Compile a copied, bounded W^X-neutral byte sequence. The worker has no
++   access to a HvCpu, live guest RAM, the MMU or the executable code cache. */
++static int compile_tier(const TierInput *input, TierImage *image)
++{
++    unsigned limit = input->tier == 1 ? input->baseline_words : input->count;
++    unsigned i = 0;
++    int folded = 0, has_side_exit = 0;
++    image->count = 0;
++    while (i < limit) {
++        uint32_t insn = input->guest[i];
++        uint64_t pc = input->pc + 4ull * i;
++        if ((insn & 0xfc000000u) == 0x14000000u) { /* B */
++            if (i + 1 < input->baseline_words) {
++                return 0;
++            }
++            emit_exit(image, branch_target(pc, insn & 0x3ffffff, 26));
++            return input->tier == 1 ? folded : i + 1 > input->baseline_words;
++        }
++        if ((insn & 0xff000010u) == 0x54000000u && (insn & 15) < 14) { /* B.cond */
++            uint64_t taken = branch_target(pc, (insn >> 5) & 0x7ffff, 19);
++            if (input->tier == 2 && i + 1 == input->baseline_words && !has_side_exit &&
++                taken == input->pc && image->count) {
++                emit_loop(image, insn, input->pc, pc + 4);
++                return 1;
++            }
++            unsigned fallthrough = emit_inverse_cond(image, insn);
++            emit_exit(image, taken);
++            target_here(image, fallthrough);
++            has_side_exit = 1;
++        } else if (insn == 0xd503201fu) { /* NOP */
++            folded = 1;
++        } else if (tier_copy(insn)) {
++            uint32_t merged = i + 1 < limit ? tier_fold(insn, input->guest[i + 1]) : 0;
++            emit_word(image, merged ? merged : insn);
++            if (merged) {
++                i++;
++                folded = 1;
++            }
++        } else {
++            break;
++        }
++        i++;
++    }
++    if (i < input->baseline_words) {
++        return 0;
++    }
++    emit_exit(image, input->pc + 4ull * i);
++    return input->tier == 1 ? folded : has_side_exit && i > input->baseline_words;
++}
++
++static TierJob *next_job(HvTiered *tiered)
++{
++    for (unsigned i = 0; i < TIER_JOBS; i++) {
++        if (tiered->jobs[i].phase == TIER_QUEUED) {
++            return &tiered->jobs[i];
++        }
++    }
++    return NULL;
++}
++
++static void *tier_worker(void *opaque)
++{
++    HvTiered *tiered = opaque;
++    (void)nice(5);
++    pthread_mutex_lock(&tiered->mu);
++    while (!tiered->stop) {
++        TierJob *job = next_job(tiered);
++        if (!job) {
++            pthread_cond_wait(&tiered->cv, &tiered->mu);
++            continue;
++        }
++        job->phase = TIER_WORKING;
++        TierInput input = job->input;
++        pthread_mutex_unlock(&tiered->mu);
++
++        TierImage image = {0};
++        uint64_t start = mach_absolute_time();
++        int useful = compile_tier(&input, &image);
++        uint64_t elapsed = mach_absolute_time() - start;
++
++        pthread_mutex_lock(&tiered->mu);
++        tiered->stats.ticks += elapsed;
++        if (useful) {
++            job->image = image;
++            job->phase = TIER_READY;
++            tiered->stats.emitted[input.tier - 1]++;
++        } else {
++            job->phase = TIER_DONE;
++            tiered->stats.rejected++;
++        }
++    }
++    pthread_mutex_unlock(&tiered->mu);
++    return NULL;
++}
++
++HvTiered *hv_tiered_start(void)
++{
++    const char *enabled = getenv("HV_AURORA_TIERED_JIT");
++    if (!enabled || strcmp(enabled, "1")) {
++        return NULL;
++    }
++    HvTiered *tiered = calloc(1, sizeof(*tiered));
++    if (!tiered) {
++        return NULL;
++    }
++    if (pthread_mutex_init(&tiered->mu, NULL)) {
++        free(tiered);
++        return NULL;
++    }
++    if (pthread_cond_init(&tiered->cv, NULL)) {
++        pthread_mutex_destroy(&tiered->mu);
++        free(tiered);
++        return NULL;
++    }
++    for (; tiered->worker_count < TIER_WORKERS; tiered->worker_count++) {
++        if (pthread_create(&tiered->workers[tiered->worker_count], NULL, tier_worker, tiered)) {
++            hv_tiered_stop(tiered);
++            return NULL;
++        }
++    }
++    return tiered;
++}
++
++void hv_tiered_stop(HvTiered *tiered)
++{
++    if (!tiered) {
++        return;
++    }
++    pthread_mutex_lock(&tiered->mu);
++    tiered->stop = 1;
++    pthread_cond_broadcast(&tiered->cv);
++    pthread_mutex_unlock(&tiered->mu);
++    for (unsigned i = 0; i < tiered->worker_count; i++) {
++        pthread_join(tiered->workers[i], NULL);
++    }
++    pthread_cond_destroy(&tiered->cv);
++    pthread_mutex_destroy(&tiered->mu);
++    free(tiered);
++}
++
++static int current_page(const HvMachine *machine, const HvBlock *base)
++{
++    HvRam *ram = base->ram;
++    return base->jit_gen == __atomic_load_n(&machine->jit_gen, __ATOMIC_ACQUIRE) &&
++           ram->size && base->ram_epoch == ram->epoch &&
++           base->gen == __atomic_load_n(&ram->page_gen[base->pg], __ATOMIC_ACQUIRE);
++}
++
++static uint32_t *select_entry(const HvMachine *machine, const HvBlock *base, const TierLocal *local,
++                              uint32_t available)
++{
++    return local->entry && available >= local->required && current_page(machine, base) ?
++           local->entry : base->code;
++}
++
++/* Like hv_jit_reserve, but optional placement cannot advance a full arena.
++   Leave one normal 1 MiB translation chunk available to foreground work. */
++static uint32_t *reserve_tier_code(HvJitRegion *region, unsigned count)
++{
++    size_t words = (count + 1u) & ~1u;
++    size_t capacity = region->limit && region->limit < region->capacity ? region->limit : region->capacity;
++    size_t used = __atomic_load_n(&region->used, __ATOMIC_RELAXED);
++    size_t needed = words + 256u * 1024u;
++    if (used > capacity || needed > capacity - used ||
++        !__atomic_compare_exchange_n(&region->used, &used, used + words, 0,
++                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++        return NULL;
++    }
++    return region->base + used;
++}
++
++static void publish_tier(HvMachine *machine, const HvBlock *base, TierJob *job,
++                         const uint32_t *guest_code, uint32_t available)
++{
++    if (pthread_mutex_trylock(&machine->tr_mu)) {
++        return;
++    }
++    if (job->input.count <= available && current_page(machine, base) &&
++        !__atomic_load_n(&machine->flush_pending, __ATOMIC_ACQUIRE) &&
++        !memcmp(guest_code, job->input.guest, job->input.count * sizeof(uint32_t)) &&
++        current_page(machine, base)) {
++        uint32_t *entry = reserve_tier_code(&machine->jit, job->image.count);
++        if (entry) {
++            hv_jit_write(&machine->jit, entry, job->image.words, job->image.count * sizeof(uint32_t));
++            hv_jit_finish(&machine->jit, entry, job->image.count);
++            job->published = entry;
++            job->published_words = job->input.count;
++            machine->tiered->stats.published[job->input.tier - 1]++;
++        }
++    } else {
++        machine->tiered->stats.stale++;
++    }
++    job->phase = TIER_DONE;
++    pthread_mutex_unlock(&machine->tr_mu);
++}
++
++uint32_t *hv_tiered_entry(HvCpu *cpu, const HvBlock *base,
++                         const uint32_t *guest_code, uint32_t available)
++{
++    HvMachine *machine = cpu->m;
++    HvTiered *tiered = machine->tiered;
++    if (cpu->index >= HV_MAX_CPUS || base->ninsns < 2 ||
++        base->ninsns > TIER_GUEST_WORDS || machine->trace ||
++        machine->stop_pc != UINT64_MAX || machine->stop_pc2 != UINT64_MAX) {
++        return base->code;
++    }
++    unsigned hash = ((base->va >> 2) ^ (base->pa >> HV_TLB_PAGE_BITS)) & (TIER_LOCAL_SLOTS - 1);
++    TierLocal *local = &tiered->profiles[cpu->index][hash];
++    if (local->baseline != base || local->generation != base->jit_gen) {
++        *local = (TierLocal){.baseline = base, .generation = base->jit_gen};
++    }
++    if (local->hits == UINT_MAX) {
++        local->hits = TIER_TWO_HITS;
++    }
++    unsigned hits = ++local->hits;
++    unsigned desired = hits >= TIER_TWO_HITS ? 2 : 1;
++    if (hits < TIER_ONE_HITS || (hits & TIER_POLL_MASK) || local->completed >= desired ||
++        pthread_mutex_trylock(&tiered->mu)) {
++        return select_entry(machine, base, local, available);
++    }
++
++    TierJob *job = NULL, *spare = NULL;
++    for (unsigned i = 0; i < TIER_JOBS; i++) {
++        TierJob *candidate = &tiered->jobs[i];
++        if (candidate->baseline == base && candidate->generation == base->jit_gen) {
++            job = candidate;
++            break;
++        }
++        if (!spare && candidate->phase != TIER_WORKING &&
++            (candidate->phase == TIER_EMPTY || candidate->generation != base->jit_gen)) {
++            spare = candidate;
++        }
++    }
++    if (job && job->phase == TIER_READY) {
++        publish_tier(machine, base, job, guest_code, available);
++    }
++    if (job && job->phase == TIER_DONE) {
++        local->completed = job->input.tier;
++        if (job->published) {
++            local->entry = job->published;
++            local->required = job->published_words;
++        } else if (local->completed >= desired) {
++            /* An observed rejection must not occupy the queue for a whole
++               arena generation. The local profile remembers the result. */
++            job->baseline = NULL;
++            job->phase = TIER_EMPTY;
++        }
++    }
++    if ((!job || job->phase == TIER_DONE) && local->completed < desired) {
++        TierJob *slot = job ? job : spare;
++        unsigned count = available < TIER_GUEST_WORDS ? available : TIER_GUEST_WORDS;
++        if (slot && current_page(machine, base)) {
++            uint64_t offset = base->pa - base->ram->pa;
++            unsigned page_words = ((1u << HV_TLB_PAGE_BITS) -
++                                   (offset & ((1u << HV_TLB_PAGE_BITS) - 1))) / 4;
++            uint64_t ram_words = (base->ram->size - offset) / 4;
++            if (count > page_words) {
++                count = page_words;
++            }
++            if (count > ram_words) {
++                count = (unsigned)ram_words;
++            }
++        }
++        if (slot && count >= base->ninsns && current_page(machine, base)) {
++            slot->baseline = base;
++            slot->generation = base->jit_gen;
++            slot->input.pc = base->va;
++            slot->input.tier = desired;
++            slot->input.baseline_words = base->ninsns;
++            slot->input.count = count;
++            memcpy(slot->input.guest, guest_code, count * sizeof(uint32_t));
++            if (!job) {
++                slot->published = NULL;
++            }
++            if (current_page(machine, base)) {
++                slot->phase = TIER_QUEUED;
++                tiered->stats.queued[desired - 1]++;
++                pthread_cond_signal(&tiered->cv);
++            } else {
++                slot->phase = TIER_DONE;
++                tiered->stats.stale++;
++            }
++        }
++    }
++    pthread_mutex_unlock(&tiered->mu);
++    return select_entry(machine, base, local, available);
++}
++
++void hv_tiered_stats(HvTiered *tiered)
++{
++    if (!tiered || pthread_mutex_trylock(&tiered->mu)) {
++        return;
++    }
++    TierStats stats = tiered->stats;
++    pthread_mutex_unlock(&tiered->mu);
++    fprintf(stderr, "aurora-tiered: tier1 queued=%llu emitted=%llu published=%llu "
++            "tier2 queued=%llu emitted=%llu published=%llu rejected=%llu stale=%llu worker_ticks=%llu\n",
++            (unsigned long long)stats.queued[0], (unsigned long long)stats.emitted[0],
++            (unsigned long long)stats.published[0], (unsigned long long)stats.queued[1],
++            (unsigned long long)stats.emitted[1], (unsigned long long)stats.published[1],
++            (unsigned long long)stats.rejected, (unsigned long long)stats.stale,
++            (unsigned long long)stats.ticks);
++}

@@ -998,6 +998,7 @@
     <string name="qemu_disk_discard">Discard</string>
     <string name="qemu_disk_detect_zeroes">Detect zeroes</string>
     <string name="qemu_io_poll">Low-latency I/O (polling)</string>
+    <string name="qemu_tpm2">TPM 2.0 device</string>
     <string name="qemu_nic_model">NIC model</string>
     <string name="qemu_dns">Guest DNS</string>
     <string name="qemu_dns_auto">system default</string>
@@ -1018,6 +1019,8 @@
     <string name="qemu_accel">Accelerator</string>
     <string name="qemu_accel_tcg">tcg (stable)</string>
     <string name="qemu_accel_henge">henge (fast, ARM64 only)</string>
+    <string name="qemu_henge_tiered_jit">Async tiered JIT (experimental)</string>
+    <string name="qemu_henge_tiered_jit_hint">Optimizes hot code in the background. Takes effect the next time the VM starts.</string>
     <string name="qemu_bind_cores">CPU cores</string>
     <string name="qemu_bind_cores_none">No pinning</string>
     <string name="qemu_bind_cores_big">Big cores</string>

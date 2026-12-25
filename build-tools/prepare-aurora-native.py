@@ -117,7 +117,9 @@ def stage(variant, qemu=None, llvm=None):
         apply(work, b"".join(c for c in re.split(rb"(?m)(?=^--- a/)", bridge)
                             if c.startswith((b"--- a/accel/henge/", b"--- a/include/system/henge-"))))
         for name, data in sorted(files.items()):
-            if variant == "page8" and re.match(r"patches/(000[6-9]|0010|001[2-9])-", name):
+            # The NVMe patches (0018 and 0022) apply during the full QEMU
+            # build. The isolated engine-side check does not include NVMe.
+            if variant == "page8" and re.match(r"patches/(000[6-9]|0010|001[2-7]|0019|002[0134])-", name):
                 apply(work, data)
         if llvm is not None:
             manifest["engine_side_static_check_sha256"] = verify_core(work, files, llvm.resolve(strict=True), dest)

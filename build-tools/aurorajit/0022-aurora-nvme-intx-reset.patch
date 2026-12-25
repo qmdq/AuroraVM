@@ -1,0 +1,221 @@
+--- a/hw/nvme/ctrl.c
++++ b/hw/nvme/ctrl.c
+@@ -782,6 +782,16 @@
+     aio_wait_bh_oneshot(qemu_get_aio_context(), nvme_noop_bh, NULL);
+ }
+ 
++static void nvme_cq_ack_if_empty(NvmeCQueue *cq, bool was_pending)
++{
++    if (!was_pending || cq->head != cq->tail || !cq->irq_enabled) {
++        return;
++    }
++
++    cq->ctrl->cq_pending--;
++    nvme_irq_deassert(cq->ctrl, cq);
++}
++
+ static void nvme_req_clear(NvmeRequest *req)
+ {
+     req->ns = NULL;
+@@ -4862,7 +4872,7 @@
+ static void nvme_cq_notifier(EventNotifier *e)
+ {
+     NvmeCQueue *cq = container_of(e, NvmeCQueue, notifier);
+-    NvmeCtrl *n = cq->ctrl;
++    bool was_pending = cq->head != cq->tail;
+ 
+     if (!event_notifier_test_and_clear(e)) {
+         return;
+@@ -4870,13 +4880,7 @@
+ 
+     nvme_update_cq_head(cq);
+ 
+-    if (cq->tail == cq->head) {
+-        if (cq->irq_enabled) {
+-            n->cq_pending--;
+-        }
+-
+-        nvme_irq_deassert(n, cq);
+-    }
++    nvme_cq_ack_if_empty(cq, was_pending);
+ 
+     qemu_bh_schedule(cq->bh);
+ }
+@@ -8323,6 +8327,10 @@
+ 
+     stl_le_p(&n->bar.intms, 0);
+     stl_le_p(&n->bar.intmc, 0);
++    /* The old CQs are gone. Their pending state cannot survive CC.EN=0. */
++    n->cq_pending = 0;
++    n->irq_status = 0;
++    nvme_irq_check(n);
+     stl_le_p(&n->bar.cc, 0);
+ 
+     n->dbbuf_dbs = 0;
+@@ -8749,6 +8757,7 @@
+     NvmeCQueue *cq = opaque;
+     NvmeCtrl *n = cq->ctrl;
+     uint32_t head = qatomic_read(&cq->pending_head);
++    bool was_pending = cq->head != cq->tail;
+ 
+     /* scheduled deferred cqe posting if queue was previously full */
+     if (nvme_cq_full(cq)) {
+@@ -8761,13 +8770,7 @@
+                        MEMTXATTRS_UNSPECIFIED);
+     }
+ 
+-    if (cq->tail == cq->head) {
+-        if (cq->irq_enabled) {
+-            n->cq_pending--;
+-        }
+-
+-        nvme_irq_deassert(n, cq);
+-    }
++    nvme_cq_ack_if_empty(cq, was_pending);
+ }
+ 
+ static void nvme_process_db(NvmeCtrl *n, hwaddr addr, int val)
+@@ -8847,18 +8850,13 @@
+             qemu_bh_schedule(cq->bh);
+         }
+ 
++        bool was_pending = cq->head != cq->tail;
+         cq->head = new_head;
+         if (!qid && n->dbbuf_enabled) {
+             stl_le_pci_dma(pci, cq->db_addr, cq->head, MEMTXATTRS_UNSPECIFIED);
+         }
+ 
+-        if (cq->tail == cq->head) {
+-            if (cq->irq_enabled) {
+-                n->cq_pending--;
+-            }
+-
+-            nvme_irq_deassert(n, cq);
+-        }
++        nvme_cq_ack_if_empty(cq, was_pending);
+     } else {
+         /* Submission queue doorbell write */
+ 
+--- a/tests/qtest/nvme-test.c
++++ b/tests/qtest/nvme-test.c
+@@ -17,6 +17,7 @@
+ #include "libqos/qgraph.h"
+ #include "libqos/pci.h"
+ #include "block/nvme.h"
++#include "standard-headers/linux/pci_regs.h"
+ 
+ typedef struct QNvme QNvme;
+ 
+@@ -381,7 +382,7 @@
+     g_assert_not_reached();
+ }
+ 
+-static void test_migrate_setup_nvme_ctrl(nvme_ctrl *ctrl)
++static void nvme_setup_admin_queues(nvme_ctrl *ctrl)
+ {
+     uint64_t cap;
+ 
+@@ -394,6 +395,8 @@
+ 
+     nvme_init_cq(ctrl, &ctrl->admin_cq, 1, 2 /* CQEs num */);
+     nvme_init_sq(ctrl, &ctrl->admin_sq, 0, 4 /* SQEs num */, &ctrl->admin_cq);
++    qtest_memset(ctrl->pdev->bus->qts, ctrl->admin_cq.phys_cqe, 0,
++                 sizeof(NvmeCqe) * ctrl->admin_cq.common.size);
+ 
+     qpci_io_writel(ctrl->pdev, ctrl->bar, NVME_REG_AQA,
+         ((ctrl->admin_cq.common.size - 1) << AQA_ACQS_SHIFT) |
+@@ -414,6 +417,76 @@
+ 
+     nvme_wait_ready(ctrl, 1);
+ }
++
++static bool nvme_intx_asserted(nvme_ctrl *ctrl)
++{
++    return (qpci_config_readw(ctrl->pdev, PCI_STATUS) & PCI_STATUS_INTERRUPT) != 0;
++}
++
++static uint64_t nvme_intx_identify(nvme_ctrl *ctrl, uint16_t cid)
++{
++    uint64_t buffer = nvme_admin_identify_ctrl(ctrl, cid, true);
++
++    for (unsigned i = 0; i < 1000 && !nvme_cqe_pending(&ctrl->admin_cq); i++) {
++        g_usleep(1000);
++    }
++    g_assert_true(nvme_cqe_pending(&ctrl->admin_cq));
++    g_assert_true(nvme_intx_asserted(ctrl));
++    return buffer;
++}
++
++static void nvme_intx_ack(nvme_ctrl *ctrl, uint64_t buffer, uint16_t cid)
++{
++    NvmeCqe cqe = nvme_handle_cqe(&ctrl->admin_sq);
++
++    g_assert_true(nvme_is_cqe_success(&cqe));
++    g_assert_cmpuint(le16_to_cpu(cqe.cid), ==, cid);
++    g_assert_false(nvme_intx_asserted(ctrl));
++    guest_free(ctrl->alloc, buffer);
++}
++
++static void nvmetest_intx_reset(void *obj, void *data, QGuestAllocator *alloc)
++{
++    QNvme *nvme = obj;
++    nvme_ctrl ctrl = { .pdev = &nvme->dev, .alloc = alloc };
++    uint64_t buffer;
++
++    qpci_device_enable(ctrl.pdev);
++    ctrl.bar = qpci_iomap(ctrl.pdev, 0, NULL);
++    nvme_setup_admin_queues(&ctrl);
++    buffer = nvme_intx_identify(&ctrl, 123);
++
++    /* Disable the controller before consuming its completion. */
++    qpci_io_writel(ctrl.pdev, ctrl.bar, NVME_REG_CC, 0);
++    nvme_wait_ready(&ctrl, 0);
++    g_assert_false(nvme_intx_asserted(&ctrl));
++    guest_free(alloc, buffer);
++    guest_free(alloc, ctrl.admin_cq.phys_cqe);
++    guest_free(alloc, ctrl.admin_sq.phys_sqe);
++
++    nvme_setup_admin_queues(&ctrl);
++    buffer = nvme_intx_identify(&ctrl, 456);
++    nvme_intx_ack(&ctrl, buffer, 456);
++    qpci_iounmap(ctrl.pdev, ctrl.bar);
++}
++
++static void nvmetest_intx_empty_doorbell(void *obj, void *data, QGuestAllocator *alloc)
++{
++    QNvme *nvme = obj;
++    nvme_ctrl ctrl = { .pdev = &nvme->dev, .alloc = alloc };
++    uint64_t buffer;
++
++    qpci_device_enable(ctrl.pdev);
++    ctrl.bar = qpci_iomap(ctrl.pdev, 0, NULL);
++    nvme_setup_admin_queues(&ctrl);
++    qpci_io_writel(ctrl.pdev, ctrl.bar, ctrl.admin_cq.common.doorbell, 0);
++    g_assert_false(nvme_intx_asserted(&ctrl));
++
++    buffer = nvme_intx_identify(&ctrl, 123);
++    nvme_intx_ack(&ctrl, buffer, 123);
++    qpci_iounmap(ctrl.pdev, ctrl.bar);
++}
++
+ 
+ typedef struct test_migrate_req {
+     uint16_t cid;
+@@ -517,7 +590,7 @@
+     ctrl->bar = qpci_iomap(ctrl->pdev, 0, NULL);
+     g_assert(pdev->bus->qts == global_qtest);
+ 
+-    test_migrate_setup_nvme_ctrl(ctrl);
++    nvme_setup_admin_queues(ctrl);
+     test_migrate_send_nvme_reqs(ctrl, test_reqs, ARRAY_SIZE(test_reqs));
+ 
+     qpci_iounmap(ctrl->pdev, ctrl->bar);
+@@ -585,6 +658,8 @@
+     });
+ 
+     qos_add_test("reg-read", "nvme", nvmetest_reg_read_test, NULL);
++    qos_add_test("intx-reset", "nvme", nvmetest_intx_reset, NULL);
++    qos_add_test("intx-empty-doorbell", "nvme", nvmetest_intx_empty_doorbell, NULL);
+ 
+     qos_add_test("migrate", "nvme", test_migrate, NULL);
+ }

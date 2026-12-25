@@ -41,6 +41,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
@@ -905,11 +906,18 @@ class QemuEngine @Inject constructor(
         var tpm: DesktopLabTpm? = null
         try {
             val cmd = buildCommand(qemuExe, portForwards, config).toMutableList()
-            if (!isX86 && isDesktopLab(config) &&
-                (DesktopLabTpm.hasIdentity(context) || settingsRepository.desktopLabTpmEnabled())) {
-                _bootStage.value = "Starting desktop TPM 2.0..."
+            val installDisk = File(context.filesDir, DesktopLabDisk.INSTALL).takeIf {
+                !isX86 && BuildConfig.DEBUG && context.packageName == DesktopLabDisk.PACKAGE_NAME &&
+                    config.vmMode == VmMode.WINDOWS && config.customImagePath == it.absolutePath
+            }
+            val tpm2Requested = !isX86 && config.vmMode == VmMode.WINDOWS &&
+                settingsRepository.getQemuTpm2Snapshot()
+            val desktopTpm = !isX86 && isDesktopLab(config) &&
+                (DesktopLabTpm.hasIdentity(context) || settingsRepository.desktopLabTpmEnabled())
+            if (installDisk != null || desktopTpm || tpm2Requested) {
+                _bootStage.value = "Starting TPM 2.0..."
                 withContext(Dispatchers.IO) {
-                    val session = DesktopLabTpm.start(context)
+                    val session = DesktopLabTpm.start(context, installDisk)
                     tpm = session
                     session.attach(cmd)
                 }
@@ -973,7 +981,7 @@ class QemuEngine @Inject constructor(
             // to emit superblocks instead of one block per basic block; it is
             // off by default upstream, so this is an A/B experiment.
             // Debug builds also apply files/henge-debug.conf (HV_* knobs and the
-            // stats interval); release builds apply hengeEnv only.
+            // stats interval).
             for ((k, v) in hengeEnv) {
                 pb.environment()[k] = v
             }
@@ -984,6 +992,18 @@ class QemuEngine @Inject constructor(
                 for ((k, v) in HengeDebugConfig.read(context).env) {
                     pb.environment()[k] = v
                 }
+            }
+            val tieredJitEnv = QemuCapabilities.HENGE_TIERED_JIT_ENV
+            // Until the switch is first saved, keep honoring the debug file.
+            val requestedTieredJit = !isX86 && config.qemuAccel == "henge" &&
+                (settingsRepository.hengeTieredJit.first() ?: (pb.environment()[tieredJitEnv] == "1"))
+            val enableTieredJit = requestedTieredJit && withContext(Dispatchers.IO) {
+                QemuCapabilities.supportsHengeTieredJit(qemuExe)
+            }
+            if (enableTieredJit) {
+                pb.environment()[tieredJitEnv] = "1"
+            } else {
+                pb.environment().remove(tieredJitEnv)
             }
             // Discard QEMU's stdout. Nothing routes there today (serial/QMP use
             // sockets), but user extra args like `-monitor stdio` could, and an
@@ -1540,9 +1560,10 @@ class QemuEngine @Inject constructor(
         // switching to ARM) would otherwise make QEMU fail to start.
         //
         // Henge pins its own validated machine string instead: GICv3 is
-        // mandatory (GICv2 secondary-CPU handshakes hang), its=off keeps PCI
-        // devices on INTx (the engine-validated interrupt path), and
-        // virtualization=off because the engine does not model EL2.
+        // mandatory (GICv2 secondary-CPU handshakes hang) and
+        // virtualization=off because the engine does not model EL2. ITS stays
+        // on: Windows ARM64 initialises MSI delivery through the ITS during
+        // HAL setup and bugchecks with HAL_INITIALIZATION_FAILED without it.
         // Downloads sharing state, computed once and shared by the machine
         // string (vhost-user needs memory-backend=mem) and the device section.
         val downloadsDir = android.os.Environment.getExternalStoragePublicDirectory(
@@ -1583,7 +1604,7 @@ class QemuEngine @Inject constructor(
         val useVirtioFs = false
 
         val machineArg = when {
-            useHenge -> "virt,gic-version=3,its=off,virtualization=off"
+            useHenge -> "virt,gic-version=3,its=on,virtualization=off"
             config.machineType.isNotBlank() && config.arch.machineMatches(config.machineType) -> config.machineType
             isX86 -> "q35"
             else -> "virt,gic-version=3" + if (config.highmem) "" else ",highmem=off"
@@ -1792,6 +1813,12 @@ class QemuEngine @Inject constructor(
                     }
                     "nvme" -> {
                         args += "-device"
+                        // The patched engine supports iothread= for NVMe, but on
+                        // Henge Windows guests stay on INTx (its=off), so the
+                        // iothread still needs the BQL for every interrupt and
+                        // measured 4K random I/O slower than the main loop.
+                        // Keep the validated path; the device property remains
+                        // available for MSI-X capable guests.
                         args += "nvme,drive=drive1,serial=qodroid_nvme,bootindex=$diskIndex"
                     }
                     "usb" -> {

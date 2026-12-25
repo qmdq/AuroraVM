@@ -1,0 +1,584 @@
+--- a/hw/nvme/ctrl.c	2026-12-23 14:52:41.209705800 +0800
++++ b/hw/nvme/ctrl.c	2026-12-24 20:44:13.115109500 +0800
+@@ -207,12 +207,14 @@
+ #include "system/system.h"
+ #include "system/block-backend.h"
+ #include "system/hostmem.h"
++#include "system/iothread.h"
+ #include "hw/pci/msix.h"
+ #include "hw/pci/pcie_sriov.h"
+ #include "system/spdm-socket.h"
+ #include "migration/blocker.h"
+ #include "migration/qemu-file-types.h"
+ #include "migration/vmstate.h"
++#include "qemu/aio-wait.h"
+ 
+ #include "nvme.h"
+ #include "dif.h"
+@@ -653,7 +655,7 @@
+ 
+ static uint8_t nvme_sq_empty(NvmeSQueue *sq)
+ {
+-    return sq->head == sq->tail;
++    return sq->head == qatomic_read(&sq->tail);
+ }
+ 
+ static void nvme_irq_check(NvmeCtrl *n)
+@@ -677,6 +679,31 @@
+     }
+ }
+ 
++/*
++ * INTx delivery walks the interrupt controller, which the vCPUs also touch
++ * under the BQL. An iothread CQE posting path therefore has to take the BQL
++ * for this (rare, MSI-X is used normally) fallback.
++ */
++static void nvme_irq_pin_update(NvmeCtrl *n, uint32_t vector, bool assert)
++{
++    bool locked = bql_locked();
++
++    if (!locked) {
++        bql_lock();
++    }
++
++    if (assert) {
++        n->irq_status |= 1 << vector;
++    } else if (!n->cq_pending) {
++        n->irq_status &= ~(1 << vector);
++    }
++    nvme_irq_check(n);
++
++    if (!locked) {
++        bql_unlock();
++    }
++}
++
+ static void nvme_irq_assert(NvmeCtrl *n, NvmeCQueue *cq)
+ {
+     PCIDevice *pci = PCI_DEVICE(n);
+@@ -688,8 +715,7 @@
+         } else {
+             trace_pci_nvme_irq_pin();
+             assert(cq->vector < 32);
+-            n->irq_status |= 1 << cq->vector;
+-            nvme_irq_check(n);
++            nvme_irq_pin_update(n, cq->vector, true);
+         }
+     } else {
+         trace_pci_nvme_irq_masked();
+@@ -703,14 +729,59 @@
+             return;
+         } else {
+             assert(cq->vector < 32);
+-            if (!n->cq_pending) {
+-                n->irq_status &= ~(1 << cq->vector);
+-            }
+-            nvme_irq_check(n);
++            nvme_irq_pin_update(n, cq->vector, false);
+         }
+     }
+ }
+ 
++/*
++ * I/O queues run in the iothread (when configured), the admin queue and all
++ * device state manipulation stay on the main loop.
++ */
++static AioContext *nvme_queue_ctx(const NvmeCtrl *n, bool io_queue)
++{
++    if (io_queue && n->iothread_ctx) {
++        return n->iothread_ctx;
++    }
++
++    return qemu_get_aio_context();
++}
++
++static void nvme_noop_bh(void *opaque)
++{
++}
++
++static void nvme_cq_doorbell_bh(void *opaque);
++
++static void nvme_iothread_park_bh(void *opaque)
++{
++    NvmeCtrl *n = opaque;
++
++    n->iothread_parked = true;
++}
++
++/*
++ * Context: BQL held, namespaces already drained.
++ *
++ * Waits until every BH that was queued in the iothread before this call has
++ * run. With @park, additionally stops the iothread from taking new doorbell
++ * work so the queues can be freed without racing a running BH. Must be
++ * called before freeing or inspecting I/O queue state from the main loop.
++ */
++static void nvme_iothread_quiesce(NvmeCtrl *n, bool park)
++{
++    if (!n->iothread_ctx) {
++        return;
++    }
++
++    aio_wait_bh_oneshot(n->iothread_ctx,
++                        park ? nvme_iothread_park_bh : nvme_noop_bh,
++                        park ? n : NULL);
++
++    /* A completion may have hopped back to the main loop; drain those too. */
++    aio_wait_bh_oneshot(qemu_get_aio_context(), nvme_noop_bh, NULL);
++}
++
+ static void nvme_req_clear(NvmeRequest *req)
+ {
+     req->ns = NULL;
+@@ -1579,9 +1650,39 @@
+     }
+ }
+ 
++typedef struct NvmeCompletionHop {
++    NvmeCQueue *cq;
++    NvmeRequest *req;
++} NvmeCompletionHop;
++
++static void nvme_enqueue_req_completion(NvmeCQueue *cq, NvmeRequest *req);
++
++static void nvme_enqueue_completion_bh(void *opaque)
++{
++    NvmeCompletionHop *hop = opaque;
++
++    nvme_enqueue_req_completion(hop->cq, hop->req);
++    g_free(hop);
++}
++
+ static void nvme_enqueue_req_completion(NvmeCQueue *cq, NvmeRequest *req)
+ {
+     assert(cq->cqid == req->sq->cqid);
++
++    /*
++     * A block request submitted for a queue that lives in another AioContext
++     * (only the admin queue can do that) completes here; finish the enqueue
++     * in the queue's own context so the request lists stay single-writer.
++     */
++    if (cq->bh_ctx != qemu_get_current_aio_context()) {
++        NvmeCompletionHop *hop = g_new(NvmeCompletionHop, 1);
++
++        hop->cq = cq;
++        hop->req = req;
++        aio_bh_schedule_oneshot(cq->bh_ctx, nvme_enqueue_completion_bh, hop);
++        return;
++    }
++
+     trace_pci_nvme_enqueue_req_completion(nvme_cid(req), cq->cqid,
+                                           le32_to_cpu(req->cqe.result),
+                                           le32_to_cpu(req->cqe.dw1),
+@@ -4786,6 +4887,15 @@
+     uint16_t offset = (cq->cqid << 3) + (1 << 2);
+     int ret;
+ 
++    /*
++     * ioeventfd handlers are registered on the main loop and would race CQE
++     * posting in the iothread. Trapped doorbell writes only schedule a BH,
++     * so keep the main-loop path when an iothread is configured.
++     */
++    if (n->iothread_ctx) {
++        return -EINVAL;
++    }
++
+     ret = event_notifier_init(&cq->notifier, 0);
+     if (ret < 0) {
+         return ret;
+@@ -4815,6 +4925,11 @@
+     uint16_t offset = sq->sqid << 3;
+     int ret;
+ 
++    /* See nvme_init_cq_ioeventfd(). */
++    if (n->iothread_ctx) {
++        return -EINVAL;
++    }
++
+     ret = event_notifier_init(&sq->notifier, 0);
+     if (ret < 0) {
+         return ret;
+@@ -4865,6 +4980,21 @@
+     }
+ }
+ 
++typedef struct NvmeQueueOp {
++    NvmeCtrl *n;
++    NvmeRequest *req;
++    uint16_t status;
++} NvmeQueueOp;
++
++static uint16_t nvme_del_sq(NvmeCtrl *n, NvmeRequest *req);
++
++static void nvme_del_sq_bh(void *opaque)
++{
++    NvmeQueueOp *op = opaque;
++
++    op->status = nvme_del_sq(op->n, op->req);
++}
++
+ static uint16_t nvme_del_sq(NvmeCtrl *n, NvmeRequest *req)
+ {
+     NvmeDeleteQ *c = (NvmeDeleteQ *)&req->cmd;
+@@ -4878,6 +5008,14 @@
+         return NVME_INVALID_QID | NVME_DNR;
+     }
+ 
++    if (n->iothread_ctx && qemu_get_current_aio_context() != n->iothread_ctx) {
++        NvmeQueueOp op = { .n = n, .req = req };
++
++        /* I/O queue state belongs to the iothread. */
++        aio_wait_bh_oneshot(n->iothread_ctx, nvme_del_sq_bh, &op);
++        return op.status;
++    }
++
+     trace_pci_nvme_del_sq(qid);
+ 
+     sq = n->sq[qid];
+@@ -4917,8 +5055,16 @@
+         QTAILQ_INSERT_TAIL(&(sq->req_list), &sq->io_req[i], entry);
+     }
+ 
+-    sq->bh = qemu_bh_new_guarded(nvme_process_sq, sq,
+-                                 &DEVICE(sq->ctrl)->mem_reentrancy_guard);
++    sq->bh_ctx = nvme_queue_ctx(n, sqid != 0);
++    /*
++     * The reentrancy guard is only meaningful when the BH and device MMIO
++     * share the BQL. In an iothread the guard would make concurrent vCPU
++     * doorbell writes be dropped ("Blocked re-entrant IO").
++     */
++    sq->bh = aio_bh_new_guarded(sq->bh_ctx, nvme_process_sq, sq,
++                                sq->bh_ctx == qemu_get_aio_context()
++                                ? &DEVICE(sq->ctrl)->mem_reentrancy_guard
++                                : NULL);
+ 
+     if (n->dbbuf_enabled) {
+         sq->db_addr = n->dbbuf_dbs + (sqid << 3);
+@@ -5587,6 +5733,10 @@
+ 
+     n->cq[cq->cqid] = NULL;
+     qemu_bh_delete(cq->bh);
++    if (cq->db_bh) {
++        qemu_bh_delete(cq->db_bh);
++        cq->db_bh = NULL;
++    }
+     if (cq->ioeventfd_enabled) {
+         memory_region_del_eventfd(&n->iomem,
+                                   0x1000 + offset, 4, false, 0, &cq->notifier);
+@@ -5601,6 +5751,15 @@
+     }
+ }
+ 
++static uint16_t nvme_del_cq(NvmeCtrl *n, NvmeRequest *req);
++
++static void nvme_del_cq_bh(void *opaque)
++{
++    NvmeQueueOp *op = opaque;
++
++    op->status = nvme_del_cq(op->n, op->req);
++}
++
+ static uint16_t nvme_del_cq(NvmeCtrl *n, NvmeRequest *req)
+ {
+     NvmeDeleteQ *c = (NvmeDeleteQ *)&req->cmd;
+@@ -5612,6 +5771,14 @@
+         return NVME_INVALID_CQID | NVME_DNR;
+     }
+ 
++    if (n->iothread_ctx && qemu_get_current_aio_context() != n->iothread_ctx) {
++        NvmeQueueOp op = { .n = n, .req = req };
++
++        /* I/O queue state belongs to the iothread. */
++        aio_wait_bh_oneshot(n->iothread_ctx, nvme_del_cq_bh, &op);
++        return op.status;
++    }
++
+     cq = n->cq[qid];
+     if (unlikely(!QTAILQ_EMPTY(&cq->sq_list))) {
+         trace_pci_nvme_err_invalid_del_cq_notempty(qid);
+@@ -5650,8 +5817,18 @@
+         }
+     }
+     n->cq[cqid] = cq;
+-    cq->bh = qemu_bh_new_guarded(nvme_post_cqes, cq,
+-                                 &DEVICE(cq->ctrl)->mem_reentrancy_guard);
++    cq->bh_ctx = nvme_queue_ctx(n, cqid != 0);
++    /*
++     * See __nvme_init_sq(): no reentrancy guard for iothread BHs, otherwise
++     * vCPU doorbell writes racing a BH would be dropped.
++     */
++    cq->bh = aio_bh_new_guarded(cq->bh_ctx, nvme_post_cqes, cq,
++                                cq->bh_ctx == qemu_get_aio_context()
++                                ? &DEVICE(cq->ctrl)->mem_reentrancy_guard
++                                : NULL);
++    if (cq->bh_ctx != qemu_get_aio_context()) {
++        cq->db_bh = aio_bh_new(cq->bh_ctx, nvme_cq_doorbell_bh, cq);
++    }
+ }
+ 
+ static void nvme_init_cq(NvmeCQueue *cq, NvmeCtrl *n, uint64_t dma_addr,
+@@ -6223,6 +6400,27 @@
+     }
+ }
+ 
++typedef struct NvmeAbortOp {
++    NvmeSQueue *sq;
++    uint16_t cid;
++} NvmeAbortOp;
++
++static void nvme_abort_io_bh(void *opaque)
++{
++    NvmeAbortOp *op = opaque;
++    NvmeRequest *r, *next;
++
++    QTAILQ_FOREACH_SAFE(r, &op->sq->out_req_list, entry, next) {
++        if (r->cqe.cid == op->cid) {
++            if (r->aiocb) {
++                r->status = NVME_CMD_ABORT_REQ;
++                blk_aio_cancel_async(r->aiocb);
++            }
++            break;
++        }
++    }
++}
++
+ static uint16_t nvme_abort(NvmeCtrl *n, NvmeRequest *req)
+ {
+     uint16_t sqid = le32_to_cpu(req->cmd.cdw10) & 0xffff;
+@@ -6253,6 +6451,14 @@
+         }
+     }
+ 
++    if (n->iothread_ctx) {
++        NvmeAbortOp op = { .sq = sq, .cid = cid };
++
++        /* The I/O SQ request list belongs to the iothread. */
++        aio_wait_bh_oneshot(n->iothread_ctx, nvme_abort_io_bh, &op);
++        return NVME_SUCCESS;
++    }
++
+     QTAILQ_FOREACH_SAFE(r, &sq->out_req_list, entry, next) {
+         if (r->cqe.cid == cid) {
+             if (r->aiocb) {
+@@ -7777,10 +7983,13 @@
+ 
+ static void nvme_update_sq_tail(NvmeSQueue *sq)
+ {
+-    ldl_le_pci_dma(PCI_DEVICE(sq->ctrl), sq->db_addr, &sq->tail,
++    uint32_t tail;
++
++    ldl_le_pci_dma(PCI_DEVICE(sq->ctrl), sq->db_addr, &tail,
+                    MEMTXATTRS_UNSPECIFIED);
++    qatomic_set(&sq->tail, tail);
+ 
+-    trace_pci_nvme_update_sq_tail(sq->sqid, sq->tail);
++    trace_pci_nvme_update_sq_tail(sq->sqid, tail);
+ }
+ 
+ static int nvme_atomic_boundary_check(NvmeCtrl *n, NvmeCmd *cmd,
+@@ -7920,9 +8129,15 @@
+ 
+     /*
+      * We don't want to have a race with nvme_ctrl_pre_save().
+-     * What implicitly protects us from this is BQL.
++     * What implicitly protects us from this is BQL, or the iothread
++     * quiesce in nvme_ctrl_pre_save() for I/O queues.
++     *
++     * The admin queue and the ioeventfd fallback run on the main loop under
++     * the BQL. I/O queues run in the iothread without it: guest memory and
++     * block backends are thread-safe, and the block layer runs the request
++     * coroutine in the submitting AioContext.
+      */
+-    assert(bql_locked());
++    assert(bql_locked() || sq->bh_ctx != qemu_get_aio_context());
+ 
+     if (n->dbbuf_enabled) {
+         nvme_update_sq_tail(sq);
+@@ -8042,6 +8257,12 @@
+     }
+ 
+     /*
++     * The iothread may still hold queued SQ/CQE work for the I/O queues.
++     * Wait for it and stop new doorbell work before the queues are freed.
++     */
++    nvme_iothread_quiesce(n, true);
++
++    /*
+      * Cancel and wait out every inflight command on every queue first. A
+      * reset is not required to be preceded by the guest's graceful
+      * Delete I/O SQ/CQ sequence, so sq/cq must not be freed below while a
+@@ -8107,6 +8328,7 @@
+     n->dbbuf_dbs = 0;
+     n->dbbuf_eis = 0;
+     n->dbbuf_enabled = false;
++    n->iothread_parked = false;
+ }
+ 
+ static void nvme_ctrl_shutdown(NvmeCtrl *n)
+@@ -8518,6 +8740,36 @@
+     return ldn_le_p(ptr + addr, size);
+ }
+ 
++/*
++ * Context: iothread BH. The guest advanced the CQ head; apply it here so it
++ * is ordered against CQE posting instead of racing it from the vCPU thread.
++ */
++static void nvme_cq_doorbell_bh(void *opaque)
++{
++    NvmeCQueue *cq = opaque;
++    NvmeCtrl *n = cq->ctrl;
++    uint32_t head = qatomic_read(&cq->pending_head);
++
++    /* scheduled deferred cqe posting if queue was previously full */
++    if (nvme_cq_full(cq)) {
++        qemu_bh_schedule(cq->bh);
++    }
++
++    cq->head = head;
++    if (!cq->cqid && n->dbbuf_enabled) {
++        stl_le_pci_dma(PCI_DEVICE(n), cq->db_addr, cq->head,
++                       MEMTXATTRS_UNSPECIFIED);
++    }
++
++    if (cq->tail == cq->head) {
++        if (cq->irq_enabled) {
++            n->cq_pending--;
++        }
++
++        nvme_irq_deassert(n, cq);
++    }
++}
++
+ static void nvme_process_db(NvmeCtrl *n, hwaddr addr, int val)
+ {
+     PCIDevice *pci = PCI_DEVICE(n);
+@@ -8584,6 +8836,12 @@
+ 
+         trace_pci_nvme_mmio_doorbell_cq(cq->cqid, new_head);
+ 
++        if (cq->db_bh) {
++            qatomic_set(&cq->pending_head, new_head);
++            qemu_bh_schedule(cq->db_bh);
++            return;
++        }
++
+         /* scheduled deferred cqe posting if queue was previously full */
+         if (nvme_cq_full(cq)) {
+             qemu_bh_schedule(cq->bh);
+@@ -8642,7 +8900,7 @@
+ 
+         trace_pci_nvme_mmio_doorbell_sq(sq->sqid, new_tail);
+ 
+-        sq->tail = new_tail;
++        qatomic_set(&sq->tail, new_tail);
+         if (!qid && n->dbbuf_enabled) {
+             /*
+              * The spec states "the host shall also update the controller's
+@@ -9653,6 +9911,10 @@
+         object_ref(OBJECT(pn->subsys));
+     }
+ 
++    if (!pci_is_vf(pci_dev) && n->iothread) {
++        n->iothread_ctx = iothread_get_aio_context(n->iothread);
++    }
++
+     if (!nvme_check_params(n, errp)) {
+         return;
+     }
+@@ -9679,6 +9941,17 @@
+             return;
+         }
+ 
++        /*
++         * Move block completions into the iothread so CQE posting does not
++         * serialise with the vCPUs on the main loop. The admin queue keeps
++         * running on the main loop; its (rare) block completions hop back.
++         */
++        if (n->iothread_ctx &&
++            blk_set_aio_context(ns->blkconf.blk, n->iothread_ctx, errp) < 0) {
++            error_prepend(errp, "nvme: cannot attach drive to iothread: ");
++            return;
++        }
++
+         n->subsys->namespaces[ns->params.nsid] = ns;
+     }
+ 
+@@ -9695,6 +9968,11 @@
+ 
+     nvme_ctrl_reset(n, NVME_RESET_FUNCTION);
+ 
++    if (n->iothread_ctx && n->namespace.blkconf.blk) {
++        blk_set_aio_context(n->namespace.blkconf.blk,
++                            qemu_get_aio_context(), NULL);
++    }
++
+     for (i = 1; i <= NVME_MAX_NAMESPACES; i++) {
+         ns = nvme_ns(n, i);
+         if (ns) {
+@@ -9746,6 +10024,8 @@
+ 
+ static const Property nvme_props[] = {
+     DEFINE_BLOCK_PROPERTIES(NvmeCtrl, namespace.blkconf),
++    DEFINE_PROP_LINK("iothread", NvmeCtrl, iothread, TYPE_IOTHREAD,
++                     IOThread *),
+     DEFINE_PROP_LINK("pmrdev", NvmeCtrl, pmr.dev, TYPE_MEMORY_BACKEND,
+                      HostMemoryBackend *),
+     DEFINE_PROP_LINK("subsys", NvmeCtrl, subsys, TYPE_NVME_SUBSYS,
+@@ -10210,6 +10490,9 @@
+         nvme_ns_drain(ns);
+     }
+ 
++    /* Wait out CQE posting BHs already queued in the iothread. */
++    nvme_iothread_quiesce(n, false);
++
+     /*
+      * Now, we should take care of AERs.
+      *
+@@ -10319,6 +10602,9 @@
+ 
+     trace_pci_nvme_post_load_enter(n);
+ 
++    /* Wait out CQE posting BHs already queued in the iothread. */
++    nvme_iothread_quiesce(n, false);
++
+     /* restore CQs first */
+     for (i = 0; i < n->num_queues; i++) {
+         NvmeCQueue *cq = n->cq[i];
+--- a/hw/nvme/nvme.h	2026-12-23 14:52:41.222226400 +0800
++++ b/hw/nvme/nvme.h	2026-12-24 19:32:12.892926200 +0800
+@@ -521,6 +521,7 @@
+     uint64_t    db_addr;
+     uint64_t    ei_addr;
+     QEMUBH      *bh;
++    AioContext  *bh_ctx;    /* context that runs bh (main loop or iothread) */
+     EventNotifier notifier;
+     bool        ioeventfd_enabled;
+     NvmeRequest *io_req;
+@@ -542,6 +543,9 @@
+     uint64_t    db_addr;
+     uint64_t    ei_addr;
+     QEMUBH      *bh;
++    QEMUBH      *db_bh;     /* deferred CQ head doorbell (iothread only) */
++    AioContext  *bh_ctx;    /* context that runs bh (main loop or iothread) */
++    uint32_t    pending_head; /* CQ head doorbell value awaiting db_bh */
+     EventNotifier notifier;
+     bool        ioeventfd_enabled;
+     QTAILQ_HEAD(, NvmeSQueue) sq_list;
+@@ -679,6 +683,17 @@
+     uint32_t    dn; /* Disable Normal */
+     NvmeAtomic  atomic;
+ 
++    /*
++     * Optional dedicated IOThread (-object iothread,id=...). When set, the
++     * block backend is attached to that context: SQ processing, block
++     * completions and CQE posting for I/O queues run there instead of
++     * serialising with the vCPUs on the main loop. The admin queue and all
++     * device state manipulation stay on the main loop.
++     */
++    struct IOThread *iothread;
++    AioContext  *iothread_ctx;
++    bool        iothread_parked; /* reset: iothread must not touch queues */
++
+     /* Socket mapping to SPDM over NVMe Security In/Out commands */
+     int spdm_socket;
+ 

@@ -96,4 +96,14 @@ aurora_vec_load:
     ret
 aurora_vec_load_end:
 .size aurora_vec_load, .-aurora_vec_load
+
+.p2align 2
+.global aurora_counter, aurora_counter_end
+.type aurora_counter,%function
+aurora_counter:
+    isb
+    mrs x0, cntvct_el0
+    ret
+aurora_counter_end:
+.size aurora_counter, .-aurora_counter
 .section .note.GNU-stack,"",%progbits
