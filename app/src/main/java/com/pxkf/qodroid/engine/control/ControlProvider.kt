@@ -87,6 +87,8 @@ internal sealed class ControlCommand {
     data class Navigate(val route: String) : ControlCommand()
     object PerfLogStart : ControlCommand()
     object PerfLogStop : ControlCommand()
+    /** Persisted switch only: record whenever the VM runs, no idle-time override. */
+    object PerfLogAuto : ControlCommand()
     object PerfLogStatus : ControlCommand()
     object PerfLogExport : ControlCommand()
     object UnknownMethod : ControlCommand()
@@ -174,6 +176,7 @@ internal fun parseCommand(method: String?, arg: String?): ControlCommand = when 
     }
     "perflog-start" -> ControlCommand.PerfLogStart
     "perflog-stop" -> ControlCommand.PerfLogStop
+    "perflog-auto" -> ControlCommand.PerfLogAuto
     "perflog-status" -> ControlCommand.PerfLogStatus
     "perflog-export" -> ControlCommand.PerfLogExport
     else -> ControlCommand.UnknownMethod
@@ -316,6 +319,7 @@ class ControlProvider : ContentProvider() {
             is ControlCommand.Navigate -> handleNavigate(ep, command.route)
             ControlCommand.PerfLogStart -> handlePerfLog(ep, on = true)
             ControlCommand.PerfLogStop -> handlePerfLog(ep, on = false)
+            ControlCommand.PerfLogAuto -> handlePerfLogAuto(ep)
             ControlCommand.PerfLogStatus -> perfLogStatus(ep)
             ControlCommand.PerfLogExport -> perfLogExport(ep)
             ControlCommand.UnknownMethod -> "error unknown-method"
@@ -476,6 +480,12 @@ class ControlProvider : ContentProvider() {
         ep.settingsRepository().setPerfLogAutoStart(on)
         ep.perfLogRecorder().setSessionOverride(on)
         return "ok perflog=" + (if (on) "on" else "off")
+    }
+
+    private suspend fun handlePerfLogAuto(ep: ControlProviderEntryPoint): String {
+        ep.settingsRepository().setPerfLogAutoStart(true)
+        ep.perfLogRecorder().setSessionOverride(null)
+        return "ok perflog=auto"
     }
 
     private fun perfLogStatus(ep: ControlProviderEntryPoint): String {
