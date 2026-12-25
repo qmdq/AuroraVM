@@ -13,6 +13,7 @@ import com.pxkf.qodroid.engine.EngineHolder
 import com.pxkf.qodroid.engine.EngineSelection
 import com.pxkf.qodroid.engine.HengeStatsExport
 import com.pxkf.qodroid.engine.HengeStatsSnapshot
+import com.pxkf.qodroid.engine.PerfLogRecorder
 import com.pxkf.qodroid.engine.RuntimeAccelerator
 import com.pxkf.qodroid.engine.RuntimeAcceleratorProbe
 import com.pxkf.qodroid.engine.VmState
@@ -76,6 +77,8 @@ data class StatusUiState(
     val diagnosticsReady: Boolean = false,
     /** HengE counter interval in seconds; 0 means the engine counters are off. */
     val hengeStatsInterval: Int = 0,
+    /** Runtime parameter log switch (persisted): record while the VM runs. */
+    val perfLogAutoStart: Boolean = true,
     val metrics: HostMetricsSnapshot = HostMetricsSnapshot(
         phoneTotalRamMb = 0,
         phoneAvailRamMb = 0,
@@ -96,6 +99,7 @@ class StatusViewModel @Inject constructor(
     private val engine: EngineHolder,
     private val settingsRepository: SettingsRepository,
     private val portForwardRepository: PortForwardRepository,
+    private val perfLogRecorder: PerfLogRecorder,
 ) : ViewModel() {
 
     private val _metrics = MutableStateFlow(defaultMetrics())
@@ -113,6 +117,8 @@ class StatusViewModel @Inject constructor(
     /** Live engine counters, fed from QEMU's stderr drain. */
     val hengeStats: StateFlow<HengeStatsSnapshot?> = EngineStatsCollector.stats
     val hengeStatsHistory: StateFlow<List<HengeStatsSnapshot>> = EngineStatsCollector.history
+    /** Runtime parameter log (engine counters + host memory/CPU/temperature/disk throughput). */
+    val perfLog: StateFlow<PerfLogRecorder.State> = perfLogRecorder.state
     private val _exportError = MutableStateFlow<String?>(null)
     val exportError: StateFlow<String?> = _exportError.asStateFlow()
 
@@ -147,11 +153,11 @@ class StatusViewModel @Inject constructor(
             _cpuTempC,
             _runtimeAccelerator,
             settingsRepository.hengeStatsInterval,
-            combine(settingsRepository.vmMode, settingsRepository.customImagePath) { mode, path ->
-                if (mode == com.pxkf.qodroid.engine.VmMode.WINDOWS) File(path.trim()).name else null
+            combine(settingsRepository.vmMode, settingsRepository.customImagePath, settingsRepository.perfLogAutoStart) { mode, path, auto ->
+                (if (mode == com.pxkf.qodroid.engine.VmMode.WINDOWS) File(path.trim()).name else null) to auto
             },
-        ) { diag, temp, accelerator, statsInterval, image ->
-            arrayOf(diag, temp, accelerator, statsInterval, image)
+        ) { diag, temp, accelerator, statsInterval, imageAndLog ->
+            arrayOf(diag, temp, accelerator, statsInterval, imageAndLog)
         },
         engine.backendIdFlow,
     ) { a, b, c, d, backendId ->
@@ -176,7 +182,8 @@ class StatusViewModel @Inject constructor(
             vmRamMb = a[1] as Int,
             vmCpus = a[2] as Int,
             storageSizeGb = a[3] as Int,
-            windowsImageName = d[4] as String?,
+            windowsImageName = (d[4] as Pair<*, *>).first as String?,
+            perfLogAutoStart = (d[4] as Pair<*, *>).second as Boolean,
             bandwidthMbps = a[4] as Int,
             loadBalanceEnabled = b[0] as Boolean,
             portForwardCount = (b[2] as List<*>).size,
@@ -228,6 +235,23 @@ class StatusViewModel @Inject constructor(
 
     fun clearExportError() {
         _exportError.value = null
+    }
+
+    fun setPerfLogAutoStart(on: Boolean) {
+        viewModelScope.launch {
+            // The UI switch is the authority: drop any perflog-start/stop override ADB left behind.
+            perfLogRecorder.setSessionOverride(null)
+            settingsRepository.setPerfLogAutoStart(on)
+        }
+    }
+
+    /** Writes one CSV of every retained runtime log and offers it. */
+    fun exportPerfLog(context: Context) {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (!perfLogRecorder.shareCsv()) {
+                _exportError.value = context.getString(com.pxkf.qodroid.R.string.status_perflog_export_empty)
+            }
+        }
     }
 
     /** Writes JSON + CSV of the retained counters into filesDir and offers them. */

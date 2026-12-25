@@ -351,6 +351,13 @@
     <string name="status_engine_export_empty">No engine counters to export yet</string>
     <string name="status_engine_export_failed">Export failed: %1$s</string>
     <string name="status_engine_export_chooser">Share performance counters</string>
+    <string name="status_perflog_title">Runtime parameter log</string>
+    <string name="status_perflog_hint">Every 2 s: engine counters, memory, CPU, temperature and disk throughput, kept in app storage until exported.</string>
+    <string name="status_perflog_status_running">Recording · %1$d samples · %2$s · %3$s</string>
+    <string name="status_perflog_status_idle">Not recording</string>
+    <string name="status_perflog_export">Export CSV</string>
+    <string name="status_perflog_export_empty">No runtime log to export yet</string>
+    <string name="status_perflog_error">Log error: %1$s</string>
     <string name="status_engine_graph_title">Guest instruction rate (estimated)</string>
     <string name="status_engine_graph_axis">Last 60 s · newer samples on the right</string>
     <string name="status_engine_per_cpu">vCPU %1$d: %2$s MIPS</string>

@@ -37,6 +37,7 @@ import com.pxkf.qodroid.engine.DesktopLabDisk
 import com.pxkf.qodroid.engine.DesktopLabTpm
 import com.pxkf.qodroid.engine.EngineHolder
 import com.pxkf.qodroid.engine.EngineSelection
+import com.pxkf.qodroid.engine.PerfLogRecorder
 import com.pxkf.qodroid.engine.LinuxBootMode
 import com.pxkf.qodroid.engine.QemuCapabilities
 import com.pxkf.qodroid.engine.VmMode
@@ -84,6 +85,10 @@ internal sealed class ControlCommand {
     data class ForwardAdd(val rule: PortForwardRule) : ControlCommand()
     data class ForwardRemove(val rule: PortForwardRule) : ControlCommand()
     data class Navigate(val route: String) : ControlCommand()
+    object PerfLogStart : ControlCommand()
+    object PerfLogStop : ControlCommand()
+    object PerfLogStatus : ControlCommand()
+    object PerfLogExport : ControlCommand()
     object UnknownMethod : ControlCommand()
     object UnknownRoute : ControlCommand()
     object BadArg : ControlCommand()
@@ -167,6 +172,10 @@ internal fun parseCommand(method: String?, arg: String?): ControlCommand = when 
         arg !in ALLOWED_NAVIGATE_ROUTES -> ControlCommand.UnknownRoute
         else -> ControlCommand.Navigate(arg)
     }
+    "perflog-start" -> ControlCommand.PerfLogStart
+    "perflog-stop" -> ControlCommand.PerfLogStop
+    "perflog-status" -> ControlCommand.PerfLogStatus
+    "perflog-export" -> ControlCommand.PerfLogExport
     else -> ControlCommand.UnknownMethod
 }
 
@@ -240,6 +249,7 @@ internal interface ControlProviderEntryPoint {
     fun portForwardRepository(): PortForwardRepository
     fun engineHolder(): EngineHolder
     fun controlNavigator(): ControlNavigator
+    fun perfLogRecorder(): PerfLogRecorder
 }
 
 /**
@@ -304,6 +314,10 @@ class ControlProvider : ContentProvider() {
             is ControlCommand.ForwardAdd -> handleForwardAdd(ep, command.rule)
             is ControlCommand.ForwardRemove -> handleForwardRemove(ep, command.rule)
             is ControlCommand.Navigate -> handleNavigate(ep, command.route)
+            ControlCommand.PerfLogStart -> handlePerfLog(ep, on = true)
+            ControlCommand.PerfLogStop -> handlePerfLog(ep, on = false)
+            ControlCommand.PerfLogStatus -> perfLogStatus(ep)
+            ControlCommand.PerfLogExport -> perfLogExport(ep)
             ControlCommand.UnknownMethod -> "error unknown-method"
             ControlCommand.UnknownRoute -> "error unknown-route"
             ControlCommand.BadArg -> "error bad-arg"
@@ -451,6 +465,29 @@ class ControlProvider : ContentProvider() {
     }
 
     private fun replyBundle(result: String): Bundle = Bundle().apply { putString(RESULT_FIELD, result) }
+
+    /**
+     * Runtime parameter log for perf runs: start/stop flip the persisted switch the Status
+     * screen shows (plus a session override so the change applies without waiting for a
+     * state change), status reports the live file, export writes one CSV of every retained
+     * log and returns its path for `adb shell run-as <pkg> cat <path>`.
+     */
+    private suspend fun handlePerfLog(ep: ControlProviderEntryPoint, on: Boolean): String {
+        ep.settingsRepository().setPerfLogAutoStart(on)
+        ep.perfLogRecorder().setSessionOverride(on)
+        return "ok perflog=" + (if (on) "on" else "off")
+    }
+
+    private fun perfLogStatus(ep: ControlProviderEntryPoint): String {
+        val s = ep.perfLogRecorder().state.value
+        return "ok running=${if (s.running) 1 else 0} samples=${s.samples} bytes=${s.bytes} " +
+            "file=${s.file?.absolutePath ?: "-"}" + (s.lastError?.let { " error=$it" } ?: "")
+    }
+
+    private fun perfLogExport(ep: ControlProviderEntryPoint): String {
+        val csv = ep.perfLogRecorder().exportCsv() ?: return "error no-samples"
+        return "ok file=${csv.absolutePath} bytes=${csv.length()}"
+    }
 
     override fun query(
         uri: Uri,

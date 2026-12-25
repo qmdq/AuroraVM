@@ -134,4 +134,39 @@ class HengeStatsParserTest {
         assertTrue(csv.contains("45.500"))
         assertTrue(csv.lines().first().startsWith("uptime_s,blocks_per_s"))
     }
+
+    @Test
+    fun mergesAuroraHostMemoryMmioAndSlowPathLines() {
+        var snapshot = HengeStatsParser.applyLine(null, mainLine)!!
+        snapshot = HengeStatsParser.applyLine(snapshot, "  slow mem causes K/s: mmio 0 code-page write 0 page end 388 tlb miss 6 other 479 entry-but-tag 1")!!
+        snapshot = HengeStatsParser.applyLine(snapshot, "  exit requests/s: TLBI posts 8, wakes 610 (of them device work 0), kick all 391, own 0")!!
+        snapshot = HengeStatsParser.applyLine(snapshot, "  mmio region gicv3-dist: reads 12.5K/s writes 40.0K/s (engine)")!!
+        snapshot = HengeStatsParser.applyLine(snapshot, "  mmio region qemu: reads 100.0K/s writes 60.0K/s")!!
+        snapshot = HengeStatsParser.applyLine(snapshot, "  mmio region total: 212.5K/s")!!
+        snapshot = HengeStatsParser.applyLine(snapshot, "  host mem: rss 1536.0 MB, anon huge 1024.0 MB, faults/s minor 1200 major 0")!!
+        assertEquals(388_000.0, snapshot.slowPageEndPerSec!!, 0.001)
+        assertEquals(479_000.0, snapshot.slowOtherPerSec!!, 0.001)
+        assertEquals(391.0, snapshot.kickAllPerSec!!, 0.001)
+        assertEquals(610.0, snapshot.wakePerSec!!, 0.001)
+        assertEquals(12_500.0 to 40_000.0, snapshot.mmioRegions["gicv3-dist"])
+        assertEquals(100_000.0 to 60_000.0, snapshot.mmioRegions["qemu"])
+        assertEquals(212_500.0, snapshot.mmioTotalPerSec!!, 0.001)
+        assertEquals(1536.0, snapshot.hostRssMb!!, 0.001)
+        assertEquals(1024.0, snapshot.hostAnonHugeMb!!, 0.001)
+        assertEquals(1200.0, snapshot.minorFaultsPerSec!!, 0.001)
+        assertEquals(0.0, snapshot.majorFaultsPerSec!!, 0.001)
+        val json = HengeStatsExport.json(listOf(snapshot))
+        assertTrue(json.contains("\"host_anon_huge_mb\":1024.000"))
+        assertTrue(json.contains("\"mmio_regions\": {\"gicv3-dist\": [12500, 40000], \"qemu\": [100000, 60000]}"))
+        val csv = HengeStatsExport.csv(listOf(snapshot))
+        assertTrue(csv.lines().first().endsWith("kick_all_per_s,wakes_per_s"))
+    }
+
+    @Test
+    fun collectorAcceptsAuroraFollowUpLines() {
+        EngineStatsCollector.accept(mainLine)
+        EngineStatsCollector.accept("  host mem: rss 100.0 MB, anon huge 0.0 MB, faults/s minor 10 major 0\n")
+        assertEquals(100.0, EngineStatsCollector.stats.value!!.hostRssMb!!, 0.001)
+        assertNotNull(EngineStatsCollector.lastLineMs.value)
+    }
 }

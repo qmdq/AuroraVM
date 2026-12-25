@@ -52,12 +52,25 @@
   全部通过；`/proc/self/stat` 解析用原生小程序验证（64 MiB 触碰 →
   minflt 16490）。
 
-## 4. 真机 A/B（待手机恢复连接）
+## 4. 真机结果（MEIZU 21，2026-12-26）
 
-计划：同一引擎 `HV_NO_THP=1` 对照默认，`chase 512000` 与
-`HV_BENCH_DATA_KB=524288`（512 MiB），各 5 次取中位数；同时记录
-host_mem 的 anon_huge_mb、minflt；再跑一次 WinPE `--stats` 看 `host mem`
-随启动的曲线和 PE 加载阶段 refill 遍历是否下降。数据出来后补入本文。
+- 内核页大小 4096，`/sys/kernel/mm/transparent_hugepage/enabled` 为
+  `[never]`：这台机器的透明大页在内核层关闭，非特权进程改不了，
+  `MADV_HUGEPAGE` 不起作用。因此 0026 的大页提示在目标机上**没有收益可测**，
+  它只对 THP 为 `madvise`/`always` 的设备有效（提示保留，默认开，
+  `HV_NO_THP=1` 可关，内核拒绝时静默回退）。
+- `chase`（512 MiB 随机置换，`memory_ab.py`，各 5 次中位数）：第一轮
+  guest 666 ns/步、原生 575；第二轮 guest 311、原生 214。两轮相差 2 倍，
+  来自未绑核时线程在大/小核间迁移和频率漂移，不是 THP（两轮的 THP 状态
+  完全相同）。脚本已改为 `taskset 80` 固定在 CPU 7（与 v7 基准一致），
+  之后的数字才有可比性。
+- `memory`（512 MiB 顺序）：4.8 / 1.4 与 8.8 / 2.6 ns/轮，同样只反映波动。
+- 随机链上原生就需 ~214–575 ns/步，guest 只多 ~90–100 ns：大工作集随机访存
+  的成本主要在宿主 TLB miss 与 DRAM 延迟，软件 TLB 的查表本身不是瓶颈；
+  而这正是大页能改善、但本机用不上的部分。
+- 0026 在这台机器上的实际价值是可观测性：`host mem` 行与运行参数记录
+  （`PerfLogRecorder`）给出 RSS、AnonHugePages、minor/major fault 曲线，
+  后续内存优化有了直接依据。
 
 ## 5. 风险与回退
 

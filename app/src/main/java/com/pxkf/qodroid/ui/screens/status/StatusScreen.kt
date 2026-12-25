@@ -53,6 +53,7 @@ import com.pxkf.qodroid.ui.components.EngineStatsGraph
 import com.pxkf.qodroid.ui.components.PodroidChipColors
 import com.pxkf.qodroid.ui.components.PodroidGhostButton
 import com.pxkf.qodroid.ui.components.PodroidListRow
+import com.pxkf.qodroid.ui.components.PodroidSwitch
 import com.pxkf.qodroid.ui.components.PodroidSectionHeader
 import com.pxkf.qodroid.ui.components.PodroidTopBar
 import com.pxkf.qodroid.ui.components.VmLoadGraph
@@ -71,6 +72,7 @@ fun StatusScreen(
     val ui by viewModel.uiState.collectAsStateWithLifecycle()
     val hengeStats by viewModel.hengeStats.collectAsStateWithLifecycle()
     val statsHistory by viewModel.hengeStatsHistory.collectAsStateWithLifecycle()
+    val perfLog by viewModel.perfLog.collectAsStateWithLifecycle()
     val exportError by viewModel.exportError.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val metrics = ui.metrics
@@ -299,6 +301,58 @@ fun StatusScreen(
                             // the interval is non-zero, so an idle section explains the
                             // switch instead of showing a wall of zero-valued rows.
                             PodroidSectionHeader(stringResource(R.string.status_engine_section))
+                            // Runtime parameter log: the engine counters below plus host memory,
+                            // CPU, temperature and disk throughput, one line every 2 s, kept in
+                            // app storage so a slow run can be analyzed afterwards.
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = stringResource(R.string.status_perflog_title),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.status_perflog_hint),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                PodroidSwitch(
+                                    checked = ui.perfLogAutoStart,
+                                    onCheckedChange = { on ->
+                                        viewModel.clearExportError()
+                                        viewModel.setPerfLogAutoStart(on)
+                                    },
+                                )
+                            }
+                            Text(
+                                text = if (perfLog.running) {
+                                    stringResource(
+                                        R.string.status_perflog_status_running,
+                                        perfLog.samples,
+                                        formatBytes(perfLog.bytes),
+                                        perfLog.file?.name ?: "",
+                                    )
+                                } else {
+                                    stringResource(R.string.status_perflog_status_idle)
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            perfLog.lastError?.let { message ->
+                                Text(
+                                    text = stringResource(R.string.status_perflog_error, message),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                            PodroidGhostButton(
+                                text = stringResource(R.string.status_perflog_export),
+                                enabled = perfLog.file != null,
+                                onClick = { viewModel.clearExportError(); viewModel.exportPerfLog(context) },
+                            )
                             val interval = ui.hengeStatsInterval
                             FlowRow(
                                 modifier = Modifier.fillMaxWidth(),
@@ -589,6 +643,12 @@ private fun formatRate(value: Double): String = when {
     value >= 1_000_000.0 -> String.format(Locale.US, "%.2fM", value / 1_000_000.0)
     value >= 1_000.0 -> String.format(Locale.US, "%.1fK", value / 1_000.0)
     else -> String.format(Locale.US, "%.0f", value)
+}
+
+private fun formatBytes(bytes: Long): String = when {
+    bytes >= 1L shl 20 -> String.format(Locale.US, "%.1f MB", bytes / 1048576.0)
+    bytes >= 1L shl 10 -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+    else -> "$bytes B"
 }
 
 @Composable

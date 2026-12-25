@@ -128,6 +128,8 @@ class SettingsRepository @Inject constructor(
         private val KEY_HENGE_TIERED_JIT = booleanPreferencesKey("henge_tiered_jit")
         /** HengE counter interval in seconds: 0 = off, 1/2/5 = enabled. */
         val KEY_HENGE_STATS_INTERVAL   = intPreferencesKey("henge_stats_interval")
+        /** Write the runtime parameter log (JSONL under files/diagnostics/perflog) while the VM runs. */
+        val KEY_PERF_LOG_AUTOSTART     = booleanPreferencesKey("perf_log_autostart")
         val KEY_QEMU_HIGHMEM           = booleanPreferencesKey("qemu_highmem")
         /** Share Downloads through virtiofs (vhost-user-fs) instead of virtio-9p.
          *  Requires the packaged virtiofsd daemon + guest WinFsp/viofs install. */
@@ -427,6 +429,7 @@ class SettingsRepository @Inject constructor(
     internal val hengeTieredJit = pref(KEY_HENGE_TIERED_JIT)
     /** 0 keeps the engine counters off; 1/2/5 emits a stats block that often. */
     val hengeStatsInterval   = pref(KEY_HENGE_STATS_INTERVAL, 0)
+    val perfLogAutoStart     = pref(KEY_PERF_LOG_AUTOSTART, true)
     val qemuHighmem          = pref(KEY_QEMU_HIGHMEM, true)
     val qemuVirtioFs         = pref(KEY_QEMU_VIRTIOFS, false)
     val qemuBindCores        = pref(KEY_QEMU_BIND_CORES, "")
@@ -679,6 +682,7 @@ class SettingsRepository @Inject constructor(
     suspend fun setQemuAccel(value: String)               = set(KEY_QEMU_ACCEL, value)
     internal suspend fun setHengeTieredJit(value: Boolean) = set(KEY_HENGE_TIERED_JIT, value)
     suspend fun setHengeStatsInterval(value: Int)        = set(KEY_HENGE_STATS_INTERVAL, value.coerceIn(0, 60))
+    suspend fun setPerfLogAutoStart(value: Boolean)      = set(KEY_PERF_LOG_AUTOSTART, value)
     suspend fun setQemuTbSizeMb(value: Int)              = set(KEY_QEMU_TB_SIZE_MB, value)
     suspend fun setQemuHighmem(value: Boolean)           = set(KEY_QEMU_HIGHMEM, value)
     suspend fun setQemuVirtioFs(value: Boolean)          = set(KEY_QEMU_VIRTIOFS, value)

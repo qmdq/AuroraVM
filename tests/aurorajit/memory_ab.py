@@ -38,7 +38,9 @@ def run(mode, iters, no_thp):
     env = {"HV_BENCH_DATA_KB": data_kb}
     if no_thp:
         env["HV_NO_THP"] = "1"
-    text = shell(f"./bench {mode} {iters}", env)
+    # Pin to logical CPU 7 as the v7 microbenchmarks did: an unpinned thread hops
+    # between big and little cores and the run-to-run spread reaches 2x.
+    text = shell(f"taskset 80 ./bench {mode} {iters}", env)
     host = re.search(r'\{"host_mem":(\{.*?\})\}', text)
     main = re.search(r'\{"mode":.*\}', text)
     if not main:

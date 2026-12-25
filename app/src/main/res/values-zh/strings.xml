@@ -294,6 +294,13 @@
     <string name="status_engine_export_empty">还没有可导出的引擎计数器</string>
     <string name="status_engine_export_failed">导出失败：%1$s</string>
     <string name="status_engine_export_chooser">分享性能计数器</string>
+    <string name="status_perflog_title">运行参数记录</string>
+    <string name="status_perflog_hint">虚拟机运行时每 2 秒记录引擎计数、内存、CPU、温度和磁盘吞吐，保存在应用私有目录，可随时导出。</string>
+    <string name="status_perflog_status_running">记录中 · %1$d 条 · %2$s · %3$s</string>
+    <string name="status_perflog_status_idle">未在记录</string>
+    <string name="status_perflog_export">导出 CSV</string>
+    <string name="status_perflog_export_empty">还没有可导出的运行记录</string>
+    <string name="status_perflog_error">记录出错：%1$s</string>
     <string name="status_engine_graph_title">客户机指令率（估算）</string>
     <string name="status_engine_graph_axis">最近 60 秒 · 新样本在右侧</string>
     <string name="status_engine_per_cpu">vCPU %1$d：%2$s MIPS</string>

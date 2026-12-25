@@ -97,6 +97,16 @@ object HostMetrics {
         return (kb / 1024.0).roundToInt().toLong()
     }
 
+    /** Proportional set size of a process of our own uid, from smaps_rollup (Android 8.1+). */
+    fun processPssMb(pid: Int): Double? = try {
+        File("/proc/$pid/smaps_rollup").useLines { lines ->
+            lines.firstOrNull { it.startsWith("Pss:") }
+                ?.substringAfter("Pss:")?.trim()?.substringBefore(" ")?.toDoubleOrNull()
+        }?.div(1024.0)
+    } catch (_: Exception) {
+        null
+    }
+
     fun formatGb(bytes: Long): String {
         val gb = bytes / (1024.0 * 1024 * 1024)
         return if (gb >= 10) "${gb.roundToInt()} GB" else String.format("%.1f GB", gb)

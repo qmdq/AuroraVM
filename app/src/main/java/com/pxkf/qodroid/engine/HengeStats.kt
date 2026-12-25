@@ -62,6 +62,23 @@ data class HengeStatsSnapshot(
     val aotHitPercent: Double? = null,
     val aotTranslationsTotal: Long? = null,
     val aotUniqueTotal: Long? = null,
+    // Aurora follow-up lines (0025 MMIO per region, 0026 host memory); null = not reported.
+    val hostRssMb: Double? = null,
+    val hostAnonHugeMb: Double? = null,
+    val minorFaultsPerSec: Double? = null,
+    val majorFaultsPerSec: Double? = null,
+    /** MMIO region name to (reads/s, writes/s): engine-owned devices and the QEMU catch-all. */
+    val mmioRegions: Map<String, Pair<Double, Double>> = emptyMap(),
+    val mmioTotalPerSec: Double? = null,
+    val slowMmioPerSec: Double? = null,
+    val slowCodeWritePerSec: Double? = null,
+    val slowPageEndPerSec: Double? = null,
+    val slowTlbMissPerSec: Double? = null,
+    val slowOtherPerSec: Double? = null,
+    val slowEntryTagPerSec: Double? = null,
+    val tlbiPostPerSec: Double? = null,
+    val wakePerSec: Double? = null,
+    val kickAllPerSec: Double? = null,
 ) {
     /** Guest instructions per second, estimated from block entries. */
     val guestMips: Double? get() = guestInsnsPerSec?.div(1_000_000.0)
@@ -100,6 +117,19 @@ object HengeStatsParser {
     private val AOT = Regex(
         """aot: translations (\d+), would-hit (\d+) \(([0-9.]+)%\), unique (\d+)""",
     )
+    private val HOSTMEM = Regex(
+        """host mem: rss ([0-9.]+) MB, anon huge ([0-9.]+) MB, faults/s minor ([0-9.]+) major ([0-9.]+)""",
+    )
+    private val SLOWWHY = Regex(
+        """slow mem causes K/s: mmio ([0-9.]+) code-page write ([0-9.]+) page end ([0-9.]+) """ +
+            """tlb miss ([0-9.]+) other ([0-9.]+) entry-but-tag ([0-9.]+)""",
+    )
+    private val EXITREQ = Regex(
+        """exit requests/s: TLBI posts ([0-9.]+), wakes ([0-9.]+) \(of them device work [0-9.]+\), """ +
+            """kick all ([0-9.]+), own ([0-9.]+)""",
+    )
+    private val MMIOTOTAL = Regex("""mmio region total: ([0-9.]+)K/s""")
+    private val MMIOREGION = Regex("""mmio region (\S+): reads ([0-9.]+)K/s writes ([0-9.]+)K/s""")
 
     /**
      * Applies one complete stats line to [current]. A new `stats` line starts
@@ -140,6 +170,36 @@ object HengeStatsParser {
                 aotHitPercent = m.groupValues[3].dbl(),
                 aotUniqueTotal = m.groupValues[4].toLongOrNull(),
             )
+        }
+        HOSTMEM.find(trimmed)?.let { m ->
+            return base.copy(
+                hostRssMb = m.groupValues[1].dbl(),
+                hostAnonHugeMb = m.groupValues[2].dbl(),
+                minorFaultsPerSec = m.groupValues[3].dbl(),
+                majorFaultsPerSec = m.groupValues[4].dbl(),
+            )
+        }
+        SLOWWHY.find(trimmed)?.let { m ->
+            fun k(i: Int) = m.groupValues[i].dbl() * 1_000.0
+            return base.copy(
+                slowMmioPerSec = k(1), slowCodeWritePerSec = k(2), slowPageEndPerSec = k(3),
+                slowTlbMissPerSec = k(4), slowOtherPerSec = k(5), slowEntryTagPerSec = k(6),
+            )
+        }
+        EXITREQ.find(trimmed)?.let { m ->
+            return base.copy(
+                tlbiPostPerSec = m.groupValues[1].dbl(),
+                wakePerSec = m.groupValues[2].dbl(),
+                kickAllPerSec = m.groupValues[3].dbl(),
+            )
+        }
+        MMIOTOTAL.find(trimmed)?.let { m ->
+            return base.copy(mmioTotalPerSec = m.groupValues[1].dbl() * 1_000.0)
+        }
+        MMIOREGION.find(trimmed)?.let { m ->
+            val reads = m.groupValues[2].dbl() * 1_000.0
+            val writes = m.groupValues[3].dbl() * 1_000.0
+            return base.copy(mmioRegions = base.mmioRegions + (m.groupValues[1] to (reads to writes)))
         }
         return base
     }
@@ -189,9 +249,12 @@ object EngineStatsCollector {
     private val buffer = StringBuilder()
     private val _stats = MutableStateFlow<HengeStatsSnapshot?>(null)
     private val _history = MutableStateFlow<List<HengeStatsSnapshot>>(emptyList())
+    private val _lastLineMs = MutableStateFlow<Long?>(null)
 
     val stats: StateFlow<HengeStatsSnapshot?> = _stats.asStateFlow()
     val history: StateFlow<List<HengeStatsSnapshot>> = _history.asStateFlow()
+    /** Wall-clock time of the latest `stats` main line; lets a reader tell a stale block from a live one. */
+    val lastLineMs: StateFlow<Long?> = _lastLineMs.asStateFlow()
 
     fun accept(chunk: String) {
         val lines: List<String>
@@ -211,13 +274,16 @@ object EngineStatsCollector {
         if (line.isEmpty()) return
         val looksLikeStats = line.startsWith("stats ") ||
             line.startsWith("aurora:") || line.startsWith("refill:") ||
-            line.startsWith("walks/s by caller:") || line.startsWith("aot:")
+            line.startsWith("walks/s by caller:") || line.startsWith("aot:") ||
+            line.startsWith("host mem:") || line.startsWith("mmio region") ||
+            line.startsWith("slow mem causes") || line.startsWith("exit requests/s:")
         if (!looksLikeStats) return
         synchronized(lock) {
             val next = HengeStatsParser.applyLine(_stats.value, line)
             if (next != null && next !== _stats.value) {
                 _stats.value = next
                 if (line.startsWith("stats ")) {
+                    _lastLineMs.value = System.currentTimeMillis()
                     _history.value = (_history.value + next).takeLast(MAX_HISTORY)
                 }
             }
@@ -259,7 +325,26 @@ object HengeStatsExport {
             append("\"chained_per_s\":").num(s.chainedPerSec).append(", ")
             append("\"ijc_fills_per_s\":").num(s.ijcFillsPerSec).append(", ")
             append("\"idle_pct\":").num(s.idlePercent).append(", ")
-            append("\"aot_hit_pct\":").nullableNum(s.aotHitPercent)
+            append("\"aot_hit_pct\":").nullableNum(s.aotHitPercent).append(", ")
+            append("\"host_rss_mb\":").nullableNum(s.hostRssMb).append(", ")
+            append("\"host_anon_huge_mb\":").nullableNum(s.hostAnonHugeMb).append(", ")
+            append("\"minor_faults_per_s\":").nullableNum(s.minorFaultsPerSec).append(", ")
+            append("\"major_faults_per_s\":").nullableNum(s.majorFaultsPerSec).append(", ")
+            append("\"mmio_total_per_s\":").nullableNum(s.mmioTotalPerSec).append(", ")
+            append("\"slow_mmio_per_s\":").nullableNum(s.slowMmioPerSec).append(", ")
+            append("\"slow_page_end_per_s\":").nullableNum(s.slowPageEndPerSec).append(", ")
+            append("\"slow_tlb_miss_per_s\":").nullableNum(s.slowTlbMissPerSec).append(", ")
+            append("\"slow_other_per_s\":").nullableNum(s.slowOtherPerSec).append(", ")
+            append("\"tlbi_post_per_s\":").nullableNum(s.tlbiPostPerSec).append(", ")
+            append("\"wakes_per_s\":").nullableNum(s.wakePerSec).append(", ")
+            append("\"kick_all_per_s\":").nullableNum(s.kickAllPerSec)
+            if (s.mmioRegions.isNotEmpty()) {
+                append(", \"mmio_regions\": {")
+                append(s.mmioRegions.entries.joinToString(", ") { (k, v) ->
+                    "\"${k.replace("\"", "")}\": [${v.first.num0()}, ${v.second.num0()}]"
+                })
+                append("}")
+            }
             append("}")
             if (index != history.lastIndex) append(",")
             appendLine()
@@ -273,7 +358,10 @@ object HengeStatsExport {
             "uptime_s,blocks_per_s,guest_mips,translated_per_s,translate_time_pct," +
                 "translate_us,slow_mem_per_s,sysreg_per_s,irq_per_s,exc_per_s," +
                 "tlb_flush_per_s,refill_calls_per_s,refill_walks_per_s,blocks_held," +
-                "jit_mb,chained_per_s,ijc_fills_per_s,idle_pct,aot_hit_pct",
+                "jit_mb,chained_per_s,ijc_fills_per_s,idle_pct,aot_hit_pct," +
+                "host_rss_mb,host_anon_huge_mb,minor_faults_per_s,major_faults_per_s," +
+                "mmio_total_per_s,slow_page_end_per_s,slow_tlb_miss_per_s,slow_other_per_s," +
+                "kick_all_per_s,wakes_per_s",
         )
         for (s in history) {
             appendLine(
@@ -285,6 +373,10 @@ object HengeStatsExport {
                     s.refillCallsPerSec.fmt(), s.refillWalksPerSec.fmt(), s.blocksHeld.toString(),
                     s.jitMb.fmt(), s.chainedPerSec.fmt(), s.ijcFillsPerSec.fmt(),
                     s.idlePercent.fmt(), s.aotHitPercent.fmt(),
+                    s.hostRssMb.fmt(), s.hostAnonHugeMb.fmt(), s.minorFaultsPerSec.fmt(),
+                    s.majorFaultsPerSec.fmt(), s.mmioTotalPerSec.fmt(), s.slowPageEndPerSec.fmt(),
+                    s.slowTlbMissPerSec.fmt(), s.slowOtherPerSec.fmt(), s.kickAllPerSec.fmt(),
+                    s.wakePerSec.fmt(),
                 ).joinToString(","),
             )
         }
@@ -298,4 +390,6 @@ object HengeStatsExport {
 
     private fun Double?.fmt(): String =
         if (this == null) "" else String.format(Locale.US, "%.3f", this)
+
+    private fun Double.num0(): String = String.format(Locale.US, "%.0f", this)
 }
