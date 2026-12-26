@@ -12,6 +12,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -97,7 +98,8 @@ import com.pxkf.qodroid.ui.components.PermissionRows
 import com.pxkf.qodroid.ui.components.PodroidDestructiveButton
 import com.pxkf.qodroid.ui.components.PodroidGhostButton
 import com.pxkf.qodroid.ui.components.PodroidListRow
-import com.pxkf.qodroid.ui.components.PodroidListRow
+import com.pxkf.qodroid.ui.components.PodroidCard
+import com.pxkf.qodroid.ui.components.PodroidSectionHeader
 import com.pxkf.qodroid.ui.components.PodroidPrimaryButton
 import com.pxkf.qodroid.ui.components.PodroidSectionLabel
 import com.pxkf.qodroid.ui.components.PodroidStatus
@@ -470,7 +472,7 @@ fun HomeScreen(
                         if (showBackendFallbackBanner) {
                             AvfFallbackBanner()
                         }
-                        HomeStatusBlock(
+                        HomeStatusCard(
                             isStarting, isRunning, isStopping, vmState, bootStage, meta, uptimeLabel,
                             batteryTempC = batteryTempC,
                             cpuTempC = cpuTempC,
@@ -488,6 +490,8 @@ fun HomeScreen(
                             onNavigateToPortForward,
                         )
                         if (showBootMode) {
+                            PodroidSectionHeader(stringResource(R.string.home_boot_config), topPadding = PodroidTokens.Spacing.XS)
+                            PodroidCard {
                             BootModeSelector(
                                 selected = vmMode,
                                 selectedArch = vmArch,
@@ -565,50 +569,55 @@ fun HomeScreen(
                                     {}
                                 },
                             )
+                            }
                         }
                         }
-                    Column(
+                    HomeActionPanel(
+                        vertical = true,
                         modifier = Modifier
                             .weight(1f)
-                            .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(PodroidTokens.Spacing.SM),
-                    ) {
-                        HomeActionButtons(
-                            isRunning = isRunning,
-                            isStarting = isStarting,
-                            isStopping = isStopping,
-                            vmState = vmState,
-                            isWindowsMode = vmMode == VmMode.WINDOWS,
-                            onStart = tempGatedStart,
-                            onStop = { showForceStopConfirm = true },
-                            onPowerOff = { showPowerOffConfirm = true },
-                            onRestart = { showRestartConfirm = true },
-                            onOpenTerminal = onNavigateToTerminal,
-                            onOpenX11 = onNavigateToX11,
-                            onBackup = onNavigateToDisk,
-                            onStatus = onNavigateToStatus,
-                        )
-                    }
+                            .align(Alignment.CenterVertically),
+                        isRunning = isRunning,
+                        isStarting = isStarting,
+                        isStopping = isStopping,
+                        vmState = vmState,
+                        isWindowsMode = vmMode == VmMode.WINDOWS,
+                        onStart = tempGatedStart,
+                        onStop = { showForceStopConfirm = true },
+                        onPowerOff = { showPowerOffConfirm = true },
+                        onRestart = { showRestartConfirm = true },
+                        onOpenTerminal = onNavigateToTerminal,
+                        onOpenX11 = onNavigateToX11,
+                        onBackup = onNavigateToDisk,
+                        onStatus = onNavigateToStatus,
+                        onQemuSettings = onNavigateToQemuSettings,
+                    )
                 }
             } else {
                 Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = PodroidTokens.Spacing.XL)
-                        // Top spacing for the first card. HomeScreen is hosted
-                        // inside the pager (embedded = true), where the shared top
-                        // bar absorbs the status-bar inset and the pager content
-                        // area has no top padding - without this the first card
-                        // sits flush against the bar. A plain top padding (rather
-                        // than a Spacer) so it does not double-stack with the
-                        // spacedBy arrangement below.
-                        .padding(
-                            top = if (embedded) PodroidTokens.Spacing.LG
-                            else PodroidTokens.Spacing.XL
-                        ),
-                    verticalArrangement = Arrangement.spacedBy(PodroidTokens.Spacing.MD),
+                    modifier = Modifier.fillMaxSize(),
                 ) {
+                    // The page scrolls above a pinned action bar, so Start / Open
+                    // never moves with the content and the power actions are
+                    // never under a scrolling thumb.
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = PodroidTokens.Spacing.XL)
+                            // Top spacing for the first card. HomeScreen is hosted
+                            // inside the pager (embedded = true), where the shared top
+                            // bar absorbs the status-bar inset and the pager content
+                            // area has no top padding - without this the first card
+                            // sits flush against the bar. A plain top padding (rather
+                            // than a Spacer) so it does not double-stack with the
+                            // spacedBy arrangement below.
+                            .padding(
+                                top = if (embedded) PodroidTokens.Spacing.LG
+                                else PodroidTokens.Spacing.XL
+                            ),
+                        verticalArrangement = Arrangement.spacedBy(PodroidTokens.Spacing.MD),
+                    ) {
                     if (missingPermissions.isNotEmpty() && !permissionsCardDismissed) {
                         PermissionsNeededCard(
                             permissions = missingPermissions,
@@ -622,7 +631,7 @@ fun HomeScreen(
                     if (showBackendFallbackBanner) {
                         AvfFallbackBanner()
                     }
-                    HomeStatusBlock(
+                    HomeStatusCard(
                         isStarting = isStarting,
                         isRunning = isRunning,
                         isStopping = isStopping,
@@ -646,6 +655,8 @@ fun HomeScreen(
                         onNavigateToPortForward,
                     )
                     if (showBootMode) {
+                        PodroidSectionHeader(stringResource(R.string.home_boot_config), topPadding = PodroidTokens.Spacing.XS)
+                        PodroidCard {
                         BootModeSelector(
                             selected = vmMode,
                             selectedArch = vmArch,
@@ -723,9 +734,15 @@ fun HomeScreen(
                                 {}
                             },
                         )
+                        }
                     }
-                    Spacer(Modifier.weight(1f))
-                    HomeActionButtons(
+                    }
+                    // Bottom breathing room so the last card is not flush with
+                    // the bar on a short page.
+                    if (!isRunning && !isStarting && !isStopping) {
+                        Spacer(Modifier.height(PodroidTokens.Spacing.XS))
+                    }
+                    HomeActionPanel(
                         isRunning = isRunning,
                         isStarting = isStarting,
                         isStopping = isStopping,
@@ -739,12 +756,8 @@ fun HomeScreen(
                         onOpenX11 = onNavigateToX11,
                         onBackup = onNavigateToDisk,
                         onStatus = onNavigateToStatus,
-                    )
-                    Spacer(
-                        Modifier.height(
-                            if (embedded) PodroidTokens.Spacing.MD
-                            else PodroidTokens.Spacing.XL
-                        )
+                        onQemuSettings = onNavigateToQemuSettings,
+                        modifier = Modifier.padding(bottom = if (embedded) PodroidTokens.Spacing.XS else PodroidTokens.Spacing.SM),
                     )
                 }
             }
@@ -1031,193 +1044,6 @@ private fun AvfFallbackBanner() {
 }
 
 @Composable
-private fun HomeStatusBlock(
-    isStarting: Boolean,
-    isRunning: Boolean,
-    isStopping: Boolean,
-    vmState: VmState,
-    bootStage: String,
-    meta: HomeMeta,
-    uptimeLabel: String?,
-    batteryTempC: Float,
-    cpuTempC: Float,
-    avfBootFailure: Boolean = false,
-    avfFailureAdvice: AvfFailureGuidance.Advice = AvfFailureGuidance.Advice.SWITCH_TO_QEMU,
-    avfNetWorkaroundFailed: Boolean = false,
-    onUseOneCore: () -> Unit = {},
-    onSwitchToQemu: () -> Unit = {},
-    onRetry: () -> Unit = {},
-    // What the VM is: the arch + guest OS picked on this page. The selector is
-    // hidden once the VM is up, so this is the only place the live configuration
-    // stays readable while it boots or runs.
-    vmMode: VmMode = VmMode.LINUX,
-    vmArch: VmArch = VmArch.ARM64,
-) {
-    // The giant status word below is what should dominate; this stays a plain
-    // body-size label in the muted colour, just marking what the block is.
-    Text(
-        text = stringResource(R.string.vm_status),
-        style = MaterialTheme.typography.bodyMedium,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.padding(top = PodroidTokens.Spacing.LG),
-    )
-    val statusText = when {
-        isStopping -> stringResource(R.string.status_stopping)
-        isStarting -> stringResource(R.string.status_starting)
-        isRunning  -> stringResource(R.string.status_running)
-        else       -> stringResource(R.string.status_stopped)
-    }
-    val statusColor = when {
-        isStopping -> MaterialTheme.colorScheme.tertiary
-        isRunning  -> MaterialTheme.colorScheme.primary
-        isStarting -> MaterialTheme.colorScheme.tertiary
-        else       -> MaterialTheme.colorScheme.onSurface
-    }
-    AnimatedContent(targetState = statusText to statusColor, label = "home_vm_status") { (text, color) ->
-        Text(
-            text = text,
-            // displayLarge carries font padding (extra ascent/descent), which made
-            // the gap above this word visibly smaller than the gap below it.
-            // Drop the font padding and pad symmetrically instead, so the block
-            // reads as one evenly spaced stack.
-            style = MaterialTheme.typography.displayLarge.copy(
-                platformStyle = PlatformTextStyle(includeFontPadding = false),
-            ),
-            color = color,
-            modifier = Modifier.padding(vertical = PodroidTokens.Spacing.SM),
-        )
-    }
-    // Configuration readout: the same arch + boot-mode pair the selector below
-    // offers, so "what am I actually running" is answerable without stopping the
-    // VM to reveal the chips. Monospace like the chips, one line, never wraps.
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(bottom = PodroidTokens.Spacing.XS),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(PodroidTokens.Spacing.XS),
-    ) {
-        HomeConfigValue(
-            text = if (vmArch == VmArch.X86_64) "x86_64" else "ARM64",
-            emphasized = true,
-        )
-        Text(
-            text = "+",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        HomeConfigValue(
-            text = stringResource(
-                if (vmMode == VmMode.WINDOWS) R.string.dual_terminal_windows
-                else R.string.dual_terminal_linux
-            ),
-            emphasized = false,
-        )
-    }
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (isStopping) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(16.dp),
-                    strokeWidth = 2.dp,
-                    color = MaterialTheme.colorScheme.tertiary,
-                )
-                Spacer(Modifier.width(PodroidTokens.Spacing.SM))
-                Text(
-                    text = stringResource(R.string.stopping_vm),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        } else {
-            val (dot, label) = when {
-                isRunning  -> PodroidStatusColors.Running  to (uptimeLabel ?: stringResource(R.string.up))
-                isStarting -> PodroidStatusColors.Starting to bootStage.ifEmpty { stringResource(R.string.status_starting) }
-                else       -> PodroidStatusColors.Stopped  to stringResource(R.string.status_idle)
-            }
-            PodroidStatus(label = label, dotColor = dot)
-        }
-        Text(
-            text = meta.resourcesLabel,
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
-    // The three hardware readings (model, battery temp, CPU temp) are one
-    // compact group: each is a key/value line with a 1 px divider underneath,
-    // exactly like the network list below, but with XS vertical padding instead
-    // of the list row's 12 dp so the group stays tight. Wrapped in a Column with
-    // no spacedBy so the host's MD gap doesn't separate a row from its divider.
-    Column {
-        if (meta.cpuModel.isNotEmpty()) {
-            HomeInfoRow(
-                label = stringResource(R.string.home_cpu_model_label),
-                value = meta.cpuModel,
-                valueColor = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        HomeBatteryTempRow(tempC = batteryTempC)
-        HomeCpuTempRow(tempC = cpuTempC)
-    }
-    if (avfNetWorkaroundFailed) {
-        Spacer(Modifier.height(PodroidTokens.Spacing.MD))
-        Text(
-            text = stringResource(R.string.avf_net_workaround_failed),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.error,
-        )
-    }
-    if (vmState is VmState.Error) {
-        Spacer(Modifier.height(PodroidTokens.Spacing.MD))
-        PodroidSectionLabel(stringResource(R.string.error_title))
-        Text(
-            text = vmState.message,
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.error,
-        )
-        if (avfBootFailure) {
-            Spacer(Modifier.height(PodroidTokens.Spacing.MD))
-            Text(
-                text = stringResource(
-                    if (avfFailureAdvice == AvfFailureGuidance.Advice.TRY_ONE_CORE)
-                        R.string.avf_boot_failed_try_one_core
-                    else
-                        R.string.avf_boot_failed_switch_qemu
-                ),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Spacer(Modifier.height(PodroidTokens.Spacing.SM))
-            if (avfFailureAdvice == AvfFailureGuidance.Advice.TRY_ONE_CORE) {
-                PodroidPrimaryButton(
-                    text = stringResource(R.string.avf_action_use_one_core),
-                    onClick = onUseOneCore,
-                )
-                Spacer(Modifier.height(PodroidTokens.Spacing.SM))
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(PodroidTokens.Spacing.SM)) {
-                PodroidGhostButton(
-                    text = stringResource(R.string.avf_action_switch_qemu),
-                    onClick = onSwitchToQemu,
-                    modifier = Modifier.weight(1f),
-                )
-                PodroidGhostButton(
-                    text = stringResource(R.string.avf_action_retry),
-                    onClick = onRetry,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
-    }
-    // Starting state: the meta row already shows the amber dot + boot-stage
-    // text, which is the canonical boot indicator. No need for a separate ring.
-}
-
-@Composable
 private fun HomeDataSection(
     isRunning: Boolean,
     isStopping: Boolean,
@@ -1231,10 +1057,11 @@ private fun HomeDataSection(
     val showError = vmState is VmState.Error
     if (showStarting || showError || isStopping) return
     if (isRunning) {
-        PodroidSectionLabel(stringResource(R.string.network))
+        PodroidSectionHeader(stringResource(R.string.network))
         // Same divider air as the hardware block above: MD = 12 dp (36 px on
         // this density), i.e. between the old 8 dp and the 16 dp the 48 dp
         // min-height used to add.
+        PodroidCard(contentPadding = PaddingValues(horizontal = PodroidTokens.Spacing.LG, vertical = PodroidTokens.Spacing.XS)) {
         Column {
             PodroidListRow(
                 label = stringResource(R.string.phone_ip),
@@ -1261,10 +1088,12 @@ private fun HomeDataSection(
                 minHeight = 0.dp,
             )
         }
+        }
     } else {
         // Same divider spacing as the hardware block above: MD vertical padding
         // with no extra min-height, so text sits 36 px from the line.
-        PodroidSectionLabel(stringResource(R.string.last_session))
+        PodroidSectionHeader(stringResource(R.string.last_session))
+        PodroidCard(contentPadding = PaddingValues(horizontal = PodroidTokens.Spacing.LG, vertical = PodroidTokens.Spacing.XS)) {
         Column {
             if (meta.lastBootDurationMs > 0L) {
                 PodroidListRow(
@@ -1290,6 +1119,7 @@ private fun HomeDataSection(
                 minHeight = 0.dp,
             )
         }
+        }
     }
 }
 
@@ -1305,145 +1135,12 @@ private fun formatBootDuration(ms: Long): String {
     }
 }
 
-/**
- * One-tap guest login plus the note about the default credentials.
- *
- * The note is on purpose: `passwd` inside the guest does change the password,
- * and doing so breaks this button, the Files tab and every other host-side
- * command — all of them authenticate with the image's built-in credential. A
- * user who renames the password and then finds the Files tab empty has no way
- * to connect the two events from the UI.
- *
- * The hint is grey rather than red: "not logged in yet" is an ordinary
- * intermediate state with an obvious next step, and the Home page reserves red
- * for the VM genuinely failing.
- */
-@Composable
-private fun HomeActionButtons(
-    isRunning: Boolean,
-    isStarting: Boolean,
-    isStopping: Boolean,
-    vmState: VmState,
-    isWindowsMode: Boolean,
-    onStart: () -> Unit,
-    onStop: () -> Unit,
-    onPowerOff: () -> Unit,
-    onRestart: () -> Unit,
-    onOpenTerminal: () -> Unit,
-    onOpenX11: () -> Unit,
-    onBackup: () -> Unit,
-    onStatus: () -> Unit,
-) {
-    Column(modifier = Modifier.fillMaxWidth()) {
-        when {
-            isStopping -> {
-                // Teardown in progress: one disabled affordance so the user can't
-                // double-stop or start over a stop that's already running. The
-                // spinner lives in the status block above.
-                PodroidPrimaryButton(
-                    text = stringResource(R.string.stopping_action),
-                    onClick = {},
-                    enabled = false,
-                )
-            }
-            isRunning -> {
-                // A Windows guest has no terminal, so the primary action opens the
-                // X11 preview (which is how you actually see the desktop) instead
-                // of dropping into an empty terminal.
-                PodroidPrimaryButton(
-                    text = stringResource(
-                        if (isWindowsMode) R.string.windows_x11_preview_open
-                        else R.string.open_terminal
-                    ),
-                    onClick = if (isWindowsMode) onOpenX11 else onOpenTerminal,
-                )
-                Spacer(Modifier.height(PodroidTokens.Spacing.SM))
-                HomeQuickActions(onBackup = onBackup, onStatus = onStatus)
-                Spacer(Modifier.height(PodroidTokens.Spacing.SM))
-                // Every action with consequences sits together at the bottom, one
-                // row away from the primary button and the quick links, and each
-                // one asks for confirmation: an accidental tap here costs a
-                // guest reboot and unsaved work. Shutdown is the ACPI power
-                // button (the only clean shutdown Windows can reach); restart is
-                // a hard stop followed by a start; force stop pulls the cord.
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(PodroidTokens.Spacing.SM),
-                ) {
-                    PodroidGhostButton(
-                        text = stringResource(R.string.home_power_off),
-                        onClick = onPowerOff,
-                        modifier = Modifier.weight(1f),
-                    )
-                    PodroidGhostButton(
-                        text = stringResource(R.string.restart),
-                        onClick = onRestart,
-                        modifier = Modifier.weight(1f),
-                    )
-                    PodroidDestructiveButton(
-                        text = stringResource(R.string.home_force_stop),
-                        onClick = onStop,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-            }
-            isStarting -> {
-                PodroidDestructiveButton(
-                    text = stringResource(R.string.home_force_stop),
-                    onClick = onStop,
-                )
-            }
-            vmState is VmState.Error -> {
-                PodroidPrimaryButton(
-                    text = stringResource(R.string.try_again),
-                    onClick = onStart,
-                )
-                Spacer(Modifier.height(PodroidTokens.Spacing.SM))
-                HomeQuickActions(onBackup = onBackup, onStatus = onStatus)
-            }
-            else -> {
-                PodroidPrimaryButton(
-                    text = stringResource(R.string.start_vm),
-                    onClick = onStart,
-                )
-                Spacer(Modifier.height(PodroidTokens.Spacing.SM))
-                HomeQuickActions(onBackup = onBackup, onStatus = onStatus)
-            }
-        }
-    }
-}
-
-@Composable
-private fun HomeQuickActions(
-    onBackup: () -> Unit,
-    onStatus: () -> Unit,
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(PodroidTokens.Spacing.MD),
-    ) {
-        PodroidGhostButton(
-            text = stringResource(R.string.home_action_backup),
-            onClick = onBackup,
-            modifier = Modifier.weight(1f),
-        )
-        PodroidGhostButton(
-            text = stringResource(R.string.home_action_status),
-            onClick = onStatus,
-            modifier = Modifier.weight(1f),
-        )
-    }
-}
-
 /** Above this battery temperature (°C) a start is gated behind a risk confirmation. */
 private const val HIGH_TEMP_THRESHOLD_C = 45f
 
 /** Refresh period for the live readout: one second, because the battery broadcast
  *  alone fires too rarely to look "live" under a sustained VM load. */
 private const val BATTERY_TEMP_POLL_MS = 1_000L
-
-/** CPU hotspot above this (°C) sustained VM performance is likely throttled. */
-private const val HIGH_CPU_TEMP_THRESHOLD_C = 75f
 
 /**
  * Live battery temperature (°C): the sticky intent's value, refreshed on every
@@ -1494,92 +1191,6 @@ private fun rememberBatteryTemperatureC(): Float {
  * is the air the divider gets on both sides, so the three readings (model /
  * battery temp / CPU temp) stay a tight block.
  */
-/**
- * One value of the Home configuration readout ("ARM64 + Linux"): monospace like
- * the arch/mode chips it echoes, in a small rounded surface so the pair reads as
- * a badge rather than as part of the status sentence above it.
- */
-@Composable
-private fun HomeConfigValue(text: String, emphasized: Boolean) {
-    Surface(
-        shape = RoundedCornerShape(PodroidTokens.Radius.Chip),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        contentColor = if (emphasized) MaterialTheme.colorScheme.onSurface
-        else MaterialTheme.colorScheme.onSurfaceVariant,
-    ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.bodyMedium,
-            fontFamily = FontFamily.Monospace,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(
-                horizontal = PodroidTokens.Spacing.SM,
-                vertical = 2.dp,
-            ),
-        )
-    }
-}
-
-@Composable
-private fun HomeInfoRow(
-    label: String,
-    value: String,
-    valueColor: Color,
-    modifier: Modifier = Modifier,
-) {
-    Column(modifier = modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = PodroidTokens.Spacing.MD),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurface,
-            )
-            Text(
-                text = value,
-                style = MaterialTheme.typography.bodyMedium,
-                color = valueColor,
-                textAlign = TextAlign.End,
-            )
-        }
-        HorizontalDivider(
-            color = MaterialTheme.colorScheme.outline,
-            thickness = 1.dp,
-        )
-    }
-}
-
-/**
- * Battery temperature as one key/value line: label flush left, reading flush right so
- * the number stays aligned while its width changes.
- */
-@Composable
-private fun HomeBatteryTempRow(
-    tempC: Float,
-    modifier: Modifier = Modifier,
-) {
-    val hasReading = tempC != Float.MIN_VALUE
-    HomeInfoRow(
-        label = stringResource(R.string.home_battery_temp_label),
-        value = if (hasReading) {
-            stringResource(R.string.home_battery_temp_value, String.format("%.1f", tempC))
-        } else {
-            stringResource(R.string.home_battery_temp_unknown)
-        },
-        valueColor = if (hasReading && tempC >= HIGH_TEMP_THRESHOLD_C) {
-            MaterialTheme.colorScheme.error
-        } else {
-            MaterialTheme.colorScheme.onSurfaceVariant
-        },
-        modifier = modifier,
-    )
-}
 
 /**
  * Battery temperature in whole degrees Celsius, read from the sticky battery-changed
@@ -1616,28 +1227,4 @@ private fun rememberCpuTemperatureC(): Float {
         }
     }
     return tempC
-}
-
-/** The CPU hotspot line: reading flush right, state hint in a theme color. */
-@Composable
-private fun HomeCpuTempRow(
-    tempC: Float,
-    modifier: Modifier = Modifier,
-) {
-    val hasReading = tempC != Float.MIN_VALUE
-    val isHot = hasReading && tempC >= HIGH_CPU_TEMP_THRESHOLD_C
-    HomeInfoRow(
-        label = stringResource(R.string.home_cpu_temp_label),
-        value = when {
-            !hasReading -> stringResource(R.string.home_cpu_temp_unknown)
-            isHot -> stringResource(R.string.home_cpu_temp_high, String.format("%.1f", tempC))
-            else -> stringResource(R.string.home_cpu_temp_normal, String.format("%.1f", tempC))
-        },
-        valueColor = if (isHot) {
-            MaterialTheme.colorScheme.error
-        } else {
-            MaterialTheme.colorScheme.primary
-        },
-        modifier = modifier,
-    )
 }

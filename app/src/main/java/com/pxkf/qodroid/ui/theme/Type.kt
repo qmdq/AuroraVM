@@ -19,13 +19,15 @@ fun buildPodroidTypography(): Typography {
     // the app cannot drift to Roboto the first time a screen reaches for a
     // slot we haven't hand-tuned yet.
     val defaults = Typography()
+    // No letter spacing anywhere: Inter is cut for 0, and negative tracking
+    // only made the small sizes harder to read at phone distances.
     return Typography(
         displayLarge = TextStyle(
             fontFamily    = ui,
-            fontWeight    = FontWeight.Thin,
+            fontWeight    = FontWeight.Light,
             fontSize      = PodroidTokens.TypeSize.Display,
-            letterSpacing = (-0.02).sp,
-            lineHeight    = 34.sp,
+            letterSpacing = 0.sp,
+            lineHeight    = 38.sp,
         ),
         displayMedium = defaults.displayMedium.copy(fontFamily = ui),
         displaySmall  = defaults.displaySmall.copy(fontFamily = ui),
@@ -35,14 +37,15 @@ fun buildPodroidTypography(): Typography {
             fontFamily = ui,
             fontWeight = FontWeight.SemiBold,
             fontSize   = PodroidTokens.TypeSize.Headline,
-            lineHeight = 26.sp,
+            lineHeight = 28.sp,
         ),
         titleLarge  = defaults.titleLarge.copy(fontFamily = ui),
         titleMedium = TextStyle(
             fontFamily    = ui,
-            fontWeight    = FontWeight.Normal,
+            fontWeight    = FontWeight.Medium,
             fontSize      = PodroidTokens.TypeSize.Title,
-            letterSpacing = (-0.005).sp,
+            letterSpacing = 0.sp,
+            lineHeight    = 20.sp,
         ),
         titleSmall = defaults.titleSmall.copy(fontFamily = ui),
         bodyLarge  = defaults.bodyLarge.copy(fontFamily = ui),
@@ -50,15 +53,16 @@ fun buildPodroidTypography(): Typography {
             fontFamily = ui,
             fontWeight = FontWeight.Normal,
             fontSize   = PodroidTokens.TypeSize.Body,
-            lineHeight = 18.sp,
+            lineHeight = 20.sp,
         ),
         bodySmall = defaults.bodySmall.copy(fontFamily = ui),
         labelLarge = defaults.labelLarge.copy(fontFamily = ui),
         labelMedium = TextStyle(
             fontFamily    = ui,
-            fontWeight    = FontWeight.Normal,
+            fontWeight    = FontWeight.Medium,
             fontSize      = PodroidTokens.TypeSize.Label,
-            letterSpacing = 1.4.sp,
+            letterSpacing = 0.sp,
+            lineHeight    = 16.sp,
         ),
         labelSmall = defaults.labelSmall.copy(fontFamily = ui),
     )

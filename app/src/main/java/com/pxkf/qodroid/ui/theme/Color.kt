@@ -3,28 +3,37 @@ package com.pxkf.qodroid.ui.theme
 import androidx.compose.ui.graphics.Color
 
 // ── Podroid "Server console" palette ──────────────────────────────────────────
+// Three neutral surface tiers in each mode, so a card on the background and a
+// filled chip on a card both read as one step up without a shadow. Neutrals
+// stay neutral (no blue or warm cast); the accent carries all the colour.
 // Dark
-val PodroidDarkBg        = Color(0xFF0A0A0A)
-val PodroidDarkSurface   = Color(0xFF141414)
-val PodroidDarkSurface2  = Color(0xFF1A1A1A)
-val PodroidDarkBorder    = Color(0xFF262626)
-val PodroidDarkText      = Color(0xFFEDEDED)
-val PodroidDarkTextMute  = Color(0xFFA3A3A3)
-val PodroidDarkTextFaint = Color(0xFF737373)
+val PodroidDarkBg           = Color(0xFF0B0B0C)
+val PodroidDarkSurface      = Color(0xFF141416)
+val PodroidDarkSurface2     = Color(0xFF1B1B1E)
+val PodroidDarkSurface3     = Color(0xFF232327)
+val PodroidDarkBorder       = Color(0xFF2C2C31)
+val PodroidDarkBorderLight  = Color(0xFF1F1F23)
+val PodroidDarkText         = Color(0xFFF2F2F3)
+val PodroidDarkTextMute     = Color(0xFFA5A5AC)
+val PodroidDarkTextFaint    = Color(0xFF6B6B72)
 
 // Light
-val PodroidLightBg        = Color(0xFFFAFAFA)
-val PodroidLightSurface   = Color(0xFFFFFFFF)
-val PodroidLightSurface2  = Color(0xFFF4F4F5)
-val PodroidLightBorder    = Color(0xFFE4E4E7)
-val PodroidLightText      = Color(0xFF0A0A0A)
-val PodroidLightTextMute  = Color(0xFF525252)
+val PodroidLightBg          = Color(0xFFF6F6F7)
+val PodroidLightSurface     = Color(0xFFFFFFFF)
+val PodroidLightSurface2    = Color(0xFFEFEFF1)
+val PodroidLightSurface3    = Color(0xFFE6E6E9)
+val PodroidLightBorder      = Color(0xFFD9D9DE)
+val PodroidLightBorderLight = Color(0xFFE8E8EC)
+val PodroidLightText        = Color(0xFF151517)
+val PodroidLightTextMute    = Color(0xFF5B5B63)
+val PodroidLightTextFaint   = Color(0xFF8E8E96)
 
 // Accent (mode-invariant)
 val PodroidAccent     = Color(0xFF4ADE80)
 val PodroidAccentInk  = Color(0xFF052E16)
 val PodroidAmber      = Color(0xFFF59E0B)
 val PodroidRed        = Color(0xFFEF4444)
+val PodroidSky        = Color(0xFF38BDF8)
 
 /**
  * One selectable accent palette. Swapping palettes recolors ONLY the accent

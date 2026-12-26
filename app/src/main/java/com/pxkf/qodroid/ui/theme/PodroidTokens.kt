@@ -29,26 +29,34 @@ object PodroidTokens {
     }
 
     object Radius {
-        val Chip   = 4.dp
+        val Chip   = 6.dp
         val Button = 8.dp
-        val Card   = 12.dp
-        val Sheet  = 20.dp
+        val Card   = 8.dp
+        val Sheet  = 16.dp
         /** Material 3 extra-large; for dialog surfaces that sit inset on a scrim. */
-        val Dialog = 28.dp
+        val Dialog = 24.dp
     }
 
     object TypeSize {
         val Display  = 32.sp
-        val Headline = 20.sp
-        val Title    = 14.sp
-        val Body     = 12.sp
-        val Label    = 10.sp
+        val Headline = 22.sp
+        val Title    = 15.sp
+        val Body     = 14.sp
+        val Label    = 12.sp
     }
 
     val Accent     = PodroidAccent
     val AccentInk  = PodroidAccentInk
     val Amber      = PodroidAmber
     val Red        = PodroidRed
+    val Sky        = PodroidSky
+
+    /** Fixed control heights so labels and icons can never resize a row. */
+    object Control {
+        val Button   = 48.dp
+        val Icon     = 44.dp
+        val MinTouch = 48.dp
+    }
 
     @Volatile private var interFamily: FontFamily? = null
 

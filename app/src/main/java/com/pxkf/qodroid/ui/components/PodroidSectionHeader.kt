@@ -28,16 +28,17 @@ import com.pxkf.qodroid.ui.theme.PodroidTokens
  * section boundaries without reading: pass [RoundedCornerShape] (the default)
  * for a top-level section and [CircleShape] for a nested sub-heading.
  *
- * The title is rendered 2 sp larger than body text
- * ([PodroidTokens.TypeSize.Title] = 14 sp vs body 12 sp) in a semibold weight
- * and the strong on-surface colour, so it clearly outranks the rows beneath it.
+ * The marker is a short vertical bar in the accent colour (3 x 14 dp), not a
+ * square: it reads as a section rule at a glance and leaves the title to carry
+ * the hierarchy. The title is one step above body text in a semibold weight.
  */
 @Composable
 fun PodroidSectionHeader(
     text: String,
     modifier: Modifier = Modifier,
-    markerShape: Shape = RoundedCornerShape(3.dp),
-    markerSize: Dp = 10.dp,
+    markerShape: Shape = RoundedCornerShape(2.dp),
+    markerHeight: Dp = 14.dp,
+    markerWidth: Dp = 3.dp,
     topPadding: Dp = PodroidTokens.Spacing.LG,
     bottomPadding: Dp = PodroidTokens.Spacing.SM,
 ) {
@@ -48,7 +49,7 @@ fun PodroidSectionHeader(
     ) {
         Box(
             modifier = Modifier
-                .size(markerSize)
+                .size(width = markerWidth, height = markerHeight)
                 .clip(markerShape)
                 .background(MaterialTheme.colorScheme.primary),
         )

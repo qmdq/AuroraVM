@@ -28,8 +28,8 @@ import androidx.compose.ui.platform.LocalContext
 private fun podroidDark(p: PodroidAccentPalette) = darkColorScheme(
     primary             = p.accent,
     onPrimary           = p.accentInk,
-    primaryContainer    = PodroidDarkSurface2,
-    onPrimaryContainer  = PodroidDarkText,
+    primaryContainer    = p.accent.copy(alpha = 0.16f),
+    onPrimaryContainer  = p.accent,
 
     secondary           = p.accent,
     onSecondary         = p.accentInk,
@@ -38,22 +38,33 @@ private fun podroidDark(p: PodroidAccentPalette) = darkColorScheme(
 
     tertiary            = p.tertiary,
     onTertiary          = p.accentInk,
+    tertiaryContainer   = p.tertiary.copy(alpha = 0.16f),
+    onTertiaryContainer = p.tertiary,
 
     background          = PodroidDarkBg,
     onBackground        = PodroidDarkText,
     surface             = PodroidDarkSurface,
     onSurface           = PodroidDarkText,
+    surfaceBright       = PodroidDarkSurface3,
+    surfaceDim          = PodroidDarkBg,
     surfaceVariant      = PodroidDarkSurface2,
     onSurfaceVariant    = PodroidDarkTextMute,
-    surfaceContainer    = PodroidDarkSurface2,
-    surfaceContainerHighest = PodroidDarkSurface2,
+    surfaceContainerLowest  = PodroidDarkBg,
+    surfaceContainerLow     = PodroidDarkSurface,
+    surfaceContainer        = PodroidDarkSurface2,
+    surfaceContainerHigh    = PodroidDarkSurface3,
+    surfaceContainerHighest = PodroidDarkSurface3,
+    surfaceTint          = p.accent,
+    inverseSurface       = PodroidDarkText,
+    inverseOnSurface     = PodroidDarkBg,
+    inversePrimary       = p.accent,
 
     outline             = PodroidDarkBorder,
-    outlineVariant      = PodroidDarkBorder,
+    outlineVariant      = PodroidDarkBorderLight,
 
     error               = PodroidRed,
     onError             = PodroidDarkText,
-    errorContainer      = PodroidDarkSurface2,
+    errorContainer      = PodroidRed.copy(alpha = 0.16f),
     onErrorContainer    = PodroidRed,
 )
 
@@ -61,8 +72,8 @@ private fun podroidDark(p: PodroidAccentPalette) = darkColorScheme(
 private fun podroidLight(p: PodroidAccentPalette) = lightColorScheme(
     primary             = p.accent,
     onPrimary           = p.accentInk,
-    primaryContainer    = PodroidLightSurface2,
-    onPrimaryContainer  = PodroidLightText,
+    primaryContainer    = p.accent.copy(alpha = 0.18f),
+    onPrimaryContainer  = p.accentInk,
 
     secondary           = p.accent,
     onSecondary         = p.accentInk,
@@ -71,22 +82,33 @@ private fun podroidLight(p: PodroidAccentPalette) = lightColorScheme(
 
     tertiary            = p.tertiary,
     onTertiary          = PodroidLightText,
+    tertiaryContainer   = p.tertiary.copy(alpha = 0.18f),
+    onTertiaryContainer = PodroidLightText,
 
     background          = PodroidLightBg,
     onBackground        = PodroidLightText,
     surface             = PodroidLightSurface,
     onSurface           = PodroidLightText,
+    surfaceBright       = PodroidLightSurface,
+    surfaceDim          = PodroidLightSurface3,
     surfaceVariant      = PodroidLightSurface2,
     onSurfaceVariant    = PodroidLightTextMute,
-    surfaceContainer    = PodroidLightSurface,
-    surfaceContainerHighest = PodroidLightSurface2,
+    surfaceContainerLowest  = PodroidLightSurface,
+    surfaceContainerLow     = PodroidLightSurface,
+    surfaceContainer        = PodroidLightSurface2,
+    surfaceContainerHigh    = PodroidLightSurface3,
+    surfaceContainerHighest = PodroidLightSurface3,
+    surfaceTint          = p.accent,
+    inverseSurface       = PodroidLightText,
+    inverseOnSurface     = PodroidLightBg,
+    inversePrimary       = p.accent,
 
     outline             = PodroidLightBorder,
-    outlineVariant      = PodroidLightBorder,
+    outlineVariant      = PodroidLightBorderLight,
 
     error               = PodroidRed,
     onError             = PodroidLightText,
-    errorContainer      = PodroidLightSurface2,
+    errorContainer      = PodroidRed.copy(alpha = 0.12f),
     onErrorContainer    = PodroidRed,
 )
 

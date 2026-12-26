@@ -8,6 +8,9 @@
 
     <!-- VM Status -->
     <string name="vm_status">虚拟机状态</string>
+    <string name="home_boot_config">启动配置</string>
+    <string name="more_actions">更多操作</string>
+    <string name="home_power">电源</string>
     <string name="status_starting">启动中</string>
     <string name="status_running">运行中</string>
     <string name="status_stopped">已停止</string>
