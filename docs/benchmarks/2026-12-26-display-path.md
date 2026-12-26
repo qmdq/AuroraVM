@@ -39,6 +39,11 @@ Windows（BasicDisplay，软光标）→ 写 GOP 帧缓冲（客机 RAM）
 - MEMFD 路径：`MemfdClient.kt` 按矩形收原始 XRGB，`MemfdFrame` 直通
   `X11ViewModel` → 渲染器；`x11-debug.conf` 的 `display=memfd` 选择。
 - 两者在 0035 之后都自动获得脏矩形粒度，无需客户端改动。
+- Guest 侧（窗口操作慢的根因）：Windows 无显卡驱动，DWM 以软件方式合成，
+  且 Win11 的窗口切换/打开/最小化带动画。每次切换 = 200–300 ms 内每帧
+  全屏软件重绘，再叠加 DBT 翻译，是"应用切换慢、窗口拖动慢"的主因。
+  关闭视觉效果即可把切换降为一次重绘（HKCU：VisualFXSetting=2、
+  MinAnimate=0、DragFullWindows=0、EnableTransparency=0，重启 explorer 生效）。
 
 ## 4. 待验证（真机）
 
