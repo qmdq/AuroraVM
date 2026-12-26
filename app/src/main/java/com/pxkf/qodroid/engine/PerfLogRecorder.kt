@@ -79,6 +79,12 @@ class PerfLogRecorder @Inject constructor(
     private var lastTempC: Float? = null
     private var lastBlock: Pair<Long, Long>? = null
     private var lastBlockMs: Long? = null
+    // PSS comes from smaps_rollup, which walks every VMA of the QEMU process
+    // (170 ms on a 4 GB guest). Sampling it every tick cost a core's worth of
+    // kernel time and cache; the number barely moves, so it is refreshed
+    // rarely and the last value is repeated between refreshes.
+    private var lastPssMb: Double? = null
+    private var lastPssMs: Long = 0
     private val qmp by lazy { QmpClient(File(context.filesDir, "qmp.sock").absolutePath) }
 
     init {
@@ -252,7 +258,12 @@ class PerfLogRecorder @Inject constructor(
         batteryTempC()?.let { o.put("battery_temp_c", it) }
         vmPct?.let { o.put("vm_cpu_pct", it) }
         metrics.emulatorRssMb?.let { o.put("engine_rss_mb", it) }
-        pid?.let { HostMetrics.processPssMb(it) }?.let { o.put("engine_pss_mb", it) }
+        val nowMs = System.currentTimeMillis()
+        if (pid != null && (lastPssMb == null || nowMs - lastPssMs >= PSS_INTERVAL_MS)) {
+            HostMetrics.processPssMb(pid)?.let { lastPssMb = it }
+            lastPssMs = nowMs
+        }
+        lastPssMb?.let { o.put("engine_pss_mb", it) }
         // Disk throughput from QMP block statistics deltas (one fresh connection per query).
         if (vm is VmState.Running) {
             runCatching { qmp.execute("query-blockstats", timeoutMs = 1_500) }.getOrNull()?.getOrNull()?.let { r ->
@@ -354,6 +365,8 @@ class PerfLogRecorder @Inject constructor(
     }
 
     companion object {
+        /** PSS refresh cadence; see [lastPssMb] for why it is not every sample. */
+        private const val PSS_INTERVAL_MS = 30_000L
         private const val INTERVAL_MS = 2_000L
         private const val ROTATE_BYTES = 32L * 1024 * 1024
         private const val KEEP_FILES = 10

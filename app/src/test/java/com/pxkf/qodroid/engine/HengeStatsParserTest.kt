@@ -167,6 +167,13 @@ class HengeStatsParserTest {
         EngineStatsCollector.accept(mainLine)
         EngineStatsCollector.accept("  host mem: rss 100.0 MB, anon huge 0.0 MB, faults/s minor 10 major 0\n")
         assertEquals(100.0, EngineStatsCollector.stats.value!!.hostRssMb!!, 0.001)
+        assertEquals(0.0, EngineStatsCollector.stats.value!!.hostAnonHugeMb!!, 0.001)
+        // 0032: no more "anon huge" (the smaps_rollup read behind it stalled the vCPU).
+        EngineStatsCollector.accept("  host mem: rss 4096.0 MB, faults/s minor 29 major 16\n")
+        assertEquals(4096.0, EngineStatsCollector.stats.value!!.hostRssMb!!, 0.001)
+        assertNull(EngineStatsCollector.stats.value!!.hostAnonHugeMb)
+        assertEquals(29.0, EngineStatsCollector.stats.value!!.minorFaultsPerSec!!, 0.001)
+        assertEquals(16.0, EngineStatsCollector.stats.value!!.majorFaultsPerSec!!, 0.001)
         assertNotNull(EngineStatsCollector.lastLineMs.value)
     }
 }

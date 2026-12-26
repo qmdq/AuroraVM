@@ -1,0 +1,91 @@
+--- a/accel/henge/engine/compat/plat_linux.c
++++ b/accel/henge/engine/compat/plat_linux.c
+@@ -6,6 +6,7 @@
+ #include <time.h>     /* clock_gettime: 启动自校准 */
+ #include <unistd.h>   /* usleep: 启动自校准 */
+ #include <sys/mman.h>
++#include <sys/resource.h>
+ #include <fcntl.h>
+ #include <string.h>
+ 
+@@ -146,41 +147,27 @@
+     (void)madvise(host, size, MADV_HUGEPAGE);
+ }
+ 
+-static uint64_t proc_kb(const char *path, const char *key) {
+-    FILE *f = fopen(path, "r");
+-    if (!f) return 0;
+-    char line[128];
+-    uint64_t v = 0;
+-    while (fgets(line, sizeof line, f)) {
+-        if (!strncmp(line, key, strlen(key))) {
+-            v = strtoull(line + strlen(key), NULL, 10);
+-            break;
+-        }
+-    }
+-    fclose(f);
+-    return v;
+-}
+-
++/* --stats: resident set and faults of this process, from O(1) sources: statm
++   reads the mm counters and getrusage reads the task accounting. The 0026
++   version read smaps_rollup for AnonHugePages, which walks every VMA of the
++   process: 170 ms per call on a 4 GB guest, on the vCPU thread that prints
++   the stats, so every stats interval froze that vCPU for 170 ms (seen on the
++   MEIZU 21 as a hitch every second). THP is never on the target anyway. */
+ int hv_host_mem_stats(uint64_t *rss_kb, uint64_t *anonhuge_kb, uint64_t *minflt, uint64_t *majflt) {
+-    *rss_kb = proc_kb("/proc/self/smaps_rollup", "Rss:");
+-    *anonhuge_kb = proc_kb("/proc/self/smaps_rollup", "AnonHugePages:");
++    *rss_kb = 0;
++    *anonhuge_kb = 0;
+     *minflt = *majflt = 0;
+-    FILE *f = fopen("/proc/self/stat", "r");
++    FILE *f = fopen("/proc/self/statm", "r");
+     if (f) {
+-        char buf[1024];
+-        size_t n = fread(buf, 1, sizeof buf - 1, f);
++        unsigned long pages = 0;
++        if (fscanf(f, "%*lu %lu", &pages) == 1)
++            *rss_kb = pages * (uint64_t)sysconf(_SC_PAGESIZE) / 1024;
+         fclose(f);
+-        buf[n] = 0;
+-        /* The comm field can hold spaces: count from the ')' before field 3. */
+-        char *p = strrchr(buf, ')');
+-        if (p) {
+-            char *save = NULL;
+-            char *tok = strtok_r(p + 1, " ", &save); /* field 3: state */
+-            for (unsigned field = 3; tok && field <= 12; field++, tok = strtok_r(NULL, " ", &save)) {
+-                if (field == 10) *minflt = strtoull(tok, NULL, 10);
+-                if (field == 12) *majflt = strtoull(tok, NULL, 10);
+-            }
+-        }
++    }
++    struct rusage ru;
++    if (getrusage(RUSAGE_SELF, &ru) == 0) {
++        *minflt = ru.ru_minflt;
++        *majflt = ru.ru_majflt;
+     }
+     return 0;
+ }
+--- a/accel/henge/engine/core/dispatch.c
++++ b/accel/henge/engine/core/dispatch.c
+@@ -1675,14 +1675,15 @@
+     }
+     if (m->prof) print_profile(m);
+     { /* Host memory of this process: what the lazily committed guest RAM
+-       actually costs, how much of it is huge-page backed, and the faults of
+-       the last interval (minor = first touch of a guest page). */
++       actually costs and the faults of the last interval (minor = first touch
++       of a guest page). Both from O(1) sources (0032): the smaps_rollup read
++       this replaced cost 170 ms per interval on the printing vCPU. */
+         static uint64_t prev_min, prev_maj;
+         static int have_prev;
+         uint64_t rss = 0, huge = 0, minf = 0, majf = 0;
+         if (hv_host_mem_stats(&rss, &huge, &minf, &majf) == 0) {
+-            fprintf(stderr, "  host mem: rss %.0f MB, anon huge %.0f MB, faults/s minor %.0f major %.0f\n",
+-                    rss / 1024.0, huge / 1024.0,
++            fprintf(stderr, "  host mem: rss %.0f MB, faults/s minor %.0f major %.0f\n",
++                    rss / 1024.0,
+                     have_prev ? (double)(minf - prev_min) / dt : 0.0,
+                     have_prev ? (double)(majf - prev_maj) / dt : 0.0);
+             prev_min = minf, prev_maj = majf, have_prev = 1;

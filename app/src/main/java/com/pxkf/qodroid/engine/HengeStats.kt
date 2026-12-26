@@ -62,7 +62,10 @@ data class HengeStatsSnapshot(
     val aotHitPercent: Double? = null,
     val aotTranslationsTotal: Long? = null,
     val aotUniqueTotal: Long? = null,
-    // Aurora follow-up lines (0025 MMIO per region, 0026 host memory); null = not reported.
+    // Aurora follow-up lines (0025 MMIO per region, 0026/0032 host memory); null = not reported.
+    // hostAnonHugeMb only exists in logs from engines before 0032, which read
+    // smaps_rollup for it; that read cost 170 ms per interval on a 4 GB guest
+    // and stalled the printing vCPU, so 0032 no longer reports it.
     val hostRssMb: Double? = null,
     val hostAnonHugeMb: Double? = null,
     val minorFaultsPerSec: Double? = null,
@@ -117,8 +120,9 @@ object HengeStatsParser {
     private val AOT = Regex(
         """aot: translations (\d+), would-hit (\d+) \(([0-9.]+)%\), unique (\d+)""",
     )
+    // 0032 dropped "anon huge"; older logs still match the second alternative.
     private val HOSTMEM = Regex(
-        """host mem: rss ([0-9.]+) MB, anon huge ([0-9.]+) MB, faults/s minor ([0-9.]+) major ([0-9.]+)""",
+        """host mem: rss ([0-9.]+) MB, (?:anon huge ([0-9.]+) MB, )?faults/s minor ([0-9.]+) major ([0-9.]+)""",
     )
     private val SLOWWHY = Regex(
         """slow mem causes K/s: mmio ([0-9.]+) code-page write ([0-9.]+) page end ([0-9.]+) """ +

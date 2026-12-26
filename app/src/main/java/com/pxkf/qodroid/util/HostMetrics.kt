@@ -10,6 +10,7 @@ import android.app.ActivityManager
 import android.content.Context
 import android.os.StatFs
 import android.system.Os
+import android.system.OsConstants
 import java.io.File
 import kotlin.math.roundToInt
 
@@ -81,7 +82,22 @@ object HostMetrics {
         null
     }
 
-    /** VmRSS from /proc/[pid]/status, in megabytes. */
+    /**
+     * Current resident set from /proc/[pid]/statm, in megabytes. statm reads
+     * the mm counters and is O(1); /proc/[pid]/status iterates the threads
+     * (23 ms on a 64-thread QEMU under load) and smaps_rollup walks every VMA
+     * (170 ms on a 4 GB guest).
+     */
+    fun processRssMb(pid: Int): Long? = try {
+        val residentPages = File("/proc/$pid/statm").useLines { lines ->
+            lines.firstOrNull()?.split(' ')?.getOrNull(1)?.toLongOrNull()
+        } ?: return null
+        (residentPages * Os.sysconf(OsConstants._SC_PAGESIZE) / (1024.0 * 1024.0)).roundToInt().toLong()
+    } catch (_: Exception) {
+        null
+    }
+
+    /** VmRSS from /proc/[pid]/status, in megabytes. Prefer [processRssMb] on hot paths. */
     fun processVmRssMb(pid: Int): Long? {
         val kb = try {
             File("/proc/$pid/status").useLines { lines ->
@@ -97,7 +113,12 @@ object HostMetrics {
         return (kb / 1024.0).roundToInt().toLong()
     }
 
-    /** Proportional set size of a process of our own uid, from smaps_rollup (Android 8.1+). */
+    /**
+     * Proportional set size of a process of our own uid, from smaps_rollup
+     * (Android 8.1+). Expensive: the kernel walks every VMA of the target, about
+     * 170 ms for the QEMU process with a 4 GB guest, so callers sample it at a
+     * slow cadence and never on a path that touches the guest.
+     */
     fun processPssMb(pid: Int): Double? = try {
         File("/proc/$pid/smaps_rollup").useLines { lines ->
             lines.firstOrNull { it.startsWith("Pss:") }
