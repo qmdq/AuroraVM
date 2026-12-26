@@ -1,0 +1,103 @@
+--- a/hw/display/ramfb.c
++++ b/hw/display/ramfb.c
+@@ -36,6 +36,15 @@
+     DisplaySurface *ds;
+     uint32_t width, height;
+     struct RAMFBCfg cfg;
++    /* 0035 dirty-rect diff state: the shadow holds the frame as of the last
++       ramfb_display_update tick, so only rows the guest actually changed get
++       pushed to the listeners. ~2.8 MB per ramfb instance. */
++    void *shadow;
++    uint32_t shadow_bytes;
++    uint8_t *fb_data;
++    uint32_t fb_stride;
++    uint32_t map_bytes;
++    bool shadow_valid;
+ };
+ 
+ static void ramfb_unmap_display_surface(pixman_image_t *image, void *unused)
+@@ -103,6 +112,14 @@
+     s->height = height;
+     qemu_free_displaysurface(s->ds);
+     s->ds = surface;
++    s->fb_data = surface_data(surface);
++    s->fb_stride = surface_stride(surface);
++    s->map_bytes = surface_stride(surface) * (uint32_t)surface_height(surface);
++    /* The mapped guest address may have moved: push one full frame and
++       restart the diff from there. */
++    g_free(s->shadow);
++    s->shadow = NULL;
++    s->shadow_valid = false;
+ }
+ 
+ void ramfb_display_update(QemuConsole *con, RAMFBState *s)
+@@ -116,8 +133,67 @@
+         s->ds = NULL;
+     }
+ 
+-    /* simple full screen update */
+-    qemu_console_update_full(con);
++    /* 0035: dirty-rect diff against the shadow of the last pushed frame.
++       ramfb has no hardware damage tracking, so this used to mark the whole
++       screen damaged every refresh tick: an idle desktop pushed a full
++       1280x720x4 frame (~2.8 MB) to the listeners 30 times a second. Row
++       memcmp against the shadow is well under a millisecond per tick and
++       shrinks a cursor move to one small band. HV_RAMFB_FULL=1 restores the
++       old behavior for A/B. */
++    static int full_push = -1;
++    if (full_push < 0) {
++        full_push = getenv("HV_RAMFB_FULL") != NULL;
++    }
++    if (full_push) {
++        qemu_console_update_full(con);
++        return;
++    }
++
++    if (!s->shadow || s->shadow_bytes != s->map_bytes) {
++        g_free(s->shadow);
++        s->shadow = g_malloc0(s->map_bytes);
++        s->shadow_bytes = s->map_bytes;
++        s->shadow_valid = false;
++    }
++    if (!s->shadow_valid) {
++        memcpy(s->shadow, s->fb_data, s->map_bytes);
++        s->shadow_valid = true;
++        qemu_console_update_full(con);   /* first frame: full */
++        return;
++    }
++
++    const uint8_t *cur = s->fb_data;
++    uint32_t stride = s->fb_stride;
++    uint32_t visible = s->width * 4;
++    uint32_t y = 0;
++    bool pushed = false;
++    while (y < s->height) {
++        uint32_t y0 = y, y1 = y;
++        while (y1 < s->height) {
++            const void *a = cur + (uint64_t)y1 * stride;
++            const void *b = s->shadow + (uint64_t)y1 * stride;
++            if (memcmp(a, b, visible) == 0) {
++                break;
++            }
++            y1++;
++        }
++        if (y1 == y0) {
++            y = y1 + 1;
++            continue;
++        }
++        /* Only the listeners know what they last drew: emit the band and
++           let each listener decide what to send. The shadow always tracks
++           the live guest frame, so the next tick diffs against what this
++           tick saw. */
++        qemu_console_update(con, 0, y0, s->width, y1 - y0);
++        memcpy(s->shadow + (uint64_t)y0 * stride, cur + (uint64_t)y0 * stride,
++               (uint64_t)(y1 - y0) * stride);
++        pushed = true;
++        y = y1 + 1;
++    }
++    if (!pushed) {
++        return;
++    }
+ }
+ 
+ static int ramfb_post_load(void *opaque, int version_id)
