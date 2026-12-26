@@ -42,6 +42,9 @@ for line in text:
         continue
     if cur is None:
         continue
+    # print_stats indents its detail lines by two spaces; match on the
+    # stripped line so a new column cannot be silently dropped again.
+    line = line.strip()
     if line.startswith("aurora: guest-insns"):
         cur["guest-insns"] = rate(line, "guest-insns")
         cur["indirect"] = rate(line, "indirect")
@@ -88,7 +91,7 @@ for line in text:
             cur.setdefault("mmio", {})[m.group(1)] = (float(m.group(2)), float(m.group(3)), m.group(4).strip())
             cur["mmio_total"] = cur.get("mmio_total", 0) + (float(m.group(2)) + float(m.group(3))) * 1e3
             cur["mmio_last"] = m.group(1)
-    elif line.startswith("    regs:"):
+    elif line.startswith("regs:"):
         # `regs: w0x1000/4=12.3K/s r0x1008/4=3.0K/s`: the busiest registers of the region above.
         regs = re.findall(r"([rw])0x([0-9a-f]+)/(\d+)=([0-9.]+)K/s", line)
         if regs and cur.get("mmio_last"):
