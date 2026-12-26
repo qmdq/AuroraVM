@@ -1,0 +1,75 @@
+--- a/accel/henge/engine/core/mmu.c
++++ b/accel/henge/engine/core/mmu.c
+@@ -1,3 +1,4 @@
++#include <time.h>
+ #include "mmu.h"
+ 
+ #include <stdlib.h>
+@@ -899,6 +900,31 @@
+     return ok;
+ }
+ 
++/* Drop that keeps trying for a bounded time before sysreg.c falls back to
++   posting and waiting for acks. A race is a target walk or cache fill in
++   flight, each a few microseconds, so a short bounded spin converts most
++   posts into precise drops. HV_TLBI_SPIN_US caps the spin; 0 posts at once. */
++int hv_tlbi_drop_remote_va_spin(HvCpu *target, uint64_t va, int asid, uint32_t spin_us) {
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    uint64_t deadline = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec + (uint64_t)spin_us * 1000ull;
++    int r = 0;
++    for (;;) {
++        r = hv_tlbi_drop_remote_va(target, va, asid);
++        if (r) return r;
++        clock_gettime(CLOCK_MONOTONIC, &ts);
++        if ((uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec >= deadline) return 0;
++        if (target->pc_state) {
++            /* Mid-walk: the walk is the short thing being raced; wait for it
++               to finish, then drop between walks. */
++            while (__atomic_load_n(&target->pc_state->walk_seq, __ATOMIC_RELAXED) & 1) {
++                clock_gettime(CLOCK_MONOTONIC, &ts);
++                if ((uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec >= deadline) return 0;
++            }
++        }
++    }
++}
++
+ const uint32_t *hv_mmu_fetch(HvCpu *cpu, uint64_t va, uint64_t *pa, uint32_t *avail) {
+     if (va & 3) {
+         hv_raise_sync(cpu, HV_EC_PC_ALIGN, 0, va, va);
+--- a/accel/henge/engine/core/mmu.h
++++ b/accel/henge/engine/core/mmu.h
+@@ -81,7 +81,8 @@
+    itself and be waited for. Its branch cache is still target's own business. */
+ /* asid -1: all. 1: done; 0: raced the target's own page walk or cache fill
+    (try again); -1: the target has to do it itself. */
+-int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid);       /* just the cached branch targets in the page */
++int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid);
++int hv_tlbi_drop_remote_va_spin(HvCpu *target, uint64_t va, int asid, uint32_t spin_us);       /* just the cached branch targets in the page */
+ void hv_ijc_drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid);
+ void hv_ucode_add(HvCpu *cpu, uint64_t va); /* a user target was cached in this page (current address space) */
+ void hv_tlb_protect_code(HvCpu *cpu, const uint8_t *host_page);
+--- a/accel/henge/engine/core/sysreg.c
++++ b/accel/henge/engine/core/sysreg.c
+@@ -620,11 +620,19 @@
+                    A drop that raced a page walk or cache fill of c's (they are
+                    short) is tried again a few times first. */
+                 int done = npages > 0, why = !npages ? (by_range ? 1 : 2) : 0;
++                static int spin_us = -1;
++                if (spin_us < 0) {
++                    const char *e = getenv("HV_TLBI_SPIN_US");
++                    spin_us = e ? atoi(e) : 10;
++                }
+                 for (uint64_t p = 0; done && p < npages; p++) {
+                     uint64_t pva = va + (p << HV_TLB_PAGE_BITS);
+                     int r = 0;
+-                    for (int t = 0; t < 4 && (r = hv_tlbi_drop_remote_va(c, pva, asid)) == 0; t++)
+-                        for (int s = 0; s < 64; s++) __asm__ volatile("yield");
++                    if (spin_us)
++                        r = hv_tlbi_drop_remote_va_spin(c, pva, asid, (uint32_t)spin_us);
++                    else
++                        for (int t = 0; t < 4 && (r = hv_tlbi_drop_remote_va(c, pva, asid)) == 0; t++)
++                            for (int s = 0; s < 64; s++) __asm__ volatile("yield");
+                     done = r == 1;
+                     if (r < 0) why = 3;
+                 }
