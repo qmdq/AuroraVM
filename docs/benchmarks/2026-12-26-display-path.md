@@ -46,3 +46,16 @@ Windows（BasicDisplay，软光标）→ 写 GOP 帧缓冲（客机 RAM）
 2. 任务管理器常开：全屏推送频率（0035 后应只在内容变化时推送）。
 3. 点击开始菜单端到端延迟（App 指针时间戳 → 帧到达时间戳）。
 4. 无花屏/黑屏/撕裂（长时间运行 + 分辨率切换）。
+
+## 5. r0035 安装后首验（19:35 启动，4 vCPU 绑核 + 4 GiB + 0032/0033/0035）
+
+- 0034 绑核生效：`henge-pin: vcpu0->core2, vcpu1->core5, vcpu2->core6,
+  vcpu3->core7，rc=0`（绑定列表经 sanitize 后升序，四个均为大核）。
+- 0032 新格式 `host mem: rss 6410 MB, faults/s minor 10 major 79` 在跑，
+  每秒一次的 smaps_rollup 170 ms 停顿确认消失。
+- TLBI 风暴塌缩：`TLBIs left to other CPUs raced 5/s`（0034 前 16704/s）、
+  `tlbi acks 32/s 0.1%`（0034 前 21111/s 占 24.8%）、`TLBI posts 38/s`
+  （0034 前 21158/s）。0033 的有界自旋把竞态精确失效的转化率提上来了。
+- 残余：majflt 79–162/s（4 GiB guest + 引擎开销下仍有 477 MB 换出，
+  但比 0034 前的 4.3 GB 大幅下降）；空闲时 vCPU 各 3–7% 运行、
+  runqueue 等待 0.6–1.6%——健康。
