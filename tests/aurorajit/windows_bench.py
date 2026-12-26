@@ -20,6 +20,7 @@ import time
 
 from build import ROOT
 from check_winpe import ready, png
+from nvme_trace_table import summarize as summarize_nvme_trace
 
 PKG = "com.pxkf.qodroid.aurorajit"
 WORK = "/data/user/0/" + PKG + "/files/win11"
@@ -104,7 +105,7 @@ def adb_shell(serial):
 
 
 def main(serial, iothread, trace, disk="bench.qcow2", label="bench", nvme_opts="", fmt="qcow2",
-         cool_to=0.0):
+         cool_to=0.0, its="on", stats=False):
     adb = ["adb", "-s", serial]
     out = ROOT / "build" / "windows" / (label + "-" + time.strftime("%Y%m%d-%H%M%S"))
     out.mkdir(parents=True, exist_ok=True)
@@ -149,8 +150,10 @@ def main(serial, iothread, trace, disk="bench.qcow2", label="bench", nvme_opts="
     print(shell("run-as " + PKG + " sha256sum " + BENCHDIR + "/diskbench.exe"), flush=True)
     nvme = "nvme,drive=benchdisk,serial=bench" + ("," + nvme_opts if nvme_opts else "")
     cmd = [engine, "-no-user-config", "-nodefaults", "-M",
-           "virt,gic-version=3,its=off,virtualization=off,acpi=on",
-           "-accel", "henge", "-cpu", "cortex-a53", "-smp", "2", "-m", "1024",
+           # The app's Henge path runs the virt machine with its=on (MSI-X
+           # capable); its=off is the INTx control used by the earlier rounds.
+           f"virt,gic-version=3,its={its},virtualization=off,acpi=on",
+           "-accel", "henge" + (",stats=1" if stats else ""), "-cpu", "cortex-a53", "-smp", "2", "-m", "1024",
            "-L", ".",
            "-drive", "if=pflash,unit=0,format=raw,readonly=on,file=../cache/AAVMF_CODE.fd.pad67108864",
            "-drive", "if=pflash,unit=1,format=raw,file=../cache/AAVMF_VARS.fd.pad67108864",
@@ -169,6 +172,7 @@ def main(serial, iothread, trace, disk="bench.qcow2", label="bench", nvme_opts="
            "-qmp", "stdio", "-serial", "file:win11/bench/serial.log"]
     if trace:
         cmd += ["--trace", "enable=pci_nvme*"]
+    print(f"its={its} stats={stats} trace={trace}", flush=True)
     start = time.monotonic()
     remote = "run-as " + PKG + " sh -c " + shlex.quote(
         "cd files && HV_JIT_SPLIT=1 timeout -k 3 600 " + shlex.join(cmd) +
@@ -249,6 +253,18 @@ def main(serial, iothread, trace, disk="bench.qcow2", label="bench", nvme_opts="
     result = result[:result.rfind("}") + 1] if "}" in result else result
     print(result.encode("ascii", "replace").decode("ascii"), flush=True)
     (out / "result.json").write_text(result or "", encoding="utf-8")
+    if trace or stats:
+        # Keep the engine / trace log with the results: the latency split and
+        # the MSI-X vs INTx count come out of it.
+        log = subprocess.run(
+            [*adb, "exec-out", "run-as", PKG, "cat", "files/win11/bench/qemu.err"],
+            capture_output=True, timeout=120).stdout.decode(errors="replace")
+        (out / "qemu.err").write_text(log, encoding="utf-8")
+        msix = len(re.findall(r"pci_nvme_irq_msix", log))
+        pin = len(re.findall(r"pci_nvme_irq_pin", log))
+        print(f"NVMe interrupts in the trace: MSI-X {msix}, INTx {pin}", flush=True)
+        if trace and "pci_nvme_io_latency" in log:
+            summarize_nvme_trace(log.splitlines())
     print(out, flush=True)
 
 
@@ -267,6 +283,10 @@ if __name__ == "__main__":
     p.add_argument("--format", default="qcow2", help="test image format: qcow2 or raw")
     p.add_argument("--cool-to", type=float, default=0.0,
                    help="wait until the hottest CPU zone is at or below this (C) before booting")
+    p.add_argument("--its", choices=("on", "off"), default="on",
+                   help="GIC ITS: on = the app's Henge path (MSI-X capable), off = INTx control")
+    p.add_argument("--stats", action="store_true",
+                   help="henge,stats=1: engine counters every second into qemu.err")
     args = p.parse_args()
     main(args.serial, args.iothread, args.trace, args.disk, args.label, args.nvme_opts, args.format,
-         args.cool_to)
+         args.cool_to, args.its, args.stats)

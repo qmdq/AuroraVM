@@ -48,5 +48,15 @@
 1. `windows_boot.py <serial> … --stats --seconds 240 --interval 10`：
    看固件 / WinPE 阶段的 `regs:` Top N（谁在刷 MMIO）、`kicks consumed` 的
    nothing 占比、`rise->iar` p99。
-2. `windows_bench.py … --trace` + `nvme_trace_table.py`：QD1 下 doorbell→SQ 与
+2. `windows_bench.py … --trace --stats` + 自动汇总：QD1 下 doorbell→SQ 与
    CQ BH 两段等待各多少微秒，对照此前推算的"两次主循环唤醒各 50–150 µs"。
+
+## 中断模式核对：INTx 还是 MSI-X
+
+应用里 Henge 路径的 machine 参数是 `virt,gic-version=3,its=on`（`QemuEngine.kt`），
+而此前所有 WinPE 基准夹具写死 `its=off`，`2026-12-24-disk-io/README.md` 里
+"Henge 的 Windows 客户机固定使用 INTx"说的是夹具，不是应用——两边可能不是
+同一条中断路径。夹具改为 `--its on|off`（默认 on，与应用一致），并在
+`--trace` 时统计 `pci_nvme_irq_msix` / `pci_nvme_irq_pin` 条数打印出来，
+用数据回答客户机到底走了哪种中断；`--stats` 同时打开 `henge,stats=1`，
+`qemu.err` 随结果一起拉回输出目录。
