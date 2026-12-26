@@ -1,0 +1,40 @@
+--- a/accel/henge/henge-accel-ops.c
++++ b/accel/henge/henge-accel-ops.c
+@@ -20,6 +20,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include <sched.h>
+ #include "qemu/error-report.h"
+ #include "qapi/error.h"
+ #include "qemu/main-loop.h"
+@@ -633,6 +634,29 @@
+ static void *henge_cpu_thread_fn(void *arg)
+ {
+     CPUState *cs = arg;
++    /* Per-vCPU core pinning (HV_VCPU_PIN="core[,core...]"): vCPU i runs on
++       the i-th listed core, one vCPU per big core, no scheduler migrations.
++       Cores beyond the vCPU count stay unpinned. HV_VCPU_PIN=off disables. */
++    {
++        const char *pin = getenv("HV_VCPU_PIN");
++        if (!pin || !*pin) pin = getenv("PODROID_BIG_CORES");
++        if (pin && *pin && !(pin[0] == 'o' && pin[1] == 'f' && pin[2] == 'f')) {
++            const char *tok = pin;
++            for (unsigned i = 0; i < cs->cpu_index && *tok; i++) {
++                while (*tok && *tok != ',') tok++;
++                if (*tok == ',') tok++;
++            }
++            if (*tok) {
++                long core = strtol(tok, NULL, 10);
++                cpu_set_t set;
++                CPU_ZERO(&set);
++                CPU_SET((int)core, &set);
++                int rc = sched_setaffinity(0, sizeof(set), &set);
++                fprintf(stderr, "henge-pin: vcpu%u -> core%ld rc=%d (%s)\n",
++                        cs->cpu_index, core, rc, strerror(rc));
++            }
++        }
++    }
+     HvCpu *cpu;
+     /* Debug knobs are immutable for the lifetime of this QEMU process. */
+     const bool measure_cost = getenv("HENGE_COST") != NULL;
