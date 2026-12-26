@@ -491,7 +491,7 @@ fun HomeScreen(
                         )
                         if (showBootMode) {
                             PodroidSectionHeader(stringResource(R.string.home_boot_config), topPadding = PodroidTokens.Spacing.XS)
-                            PodroidCard {
+                            PodroidCard(contentPadding = PaddingValues(start = PodroidTokens.Spacing.LG, end = PodroidTokens.Spacing.LG, top = PodroidTokens.Spacing.SM, bottom = PodroidTokens.Spacing.LG)) {
                             BootModeSelector(
                                 selected = vmMode,
                                 selectedArch = vmArch,
@@ -656,7 +656,7 @@ fun HomeScreen(
                     )
                     if (showBootMode) {
                         PodroidSectionHeader(stringResource(R.string.home_boot_config), topPadding = PodroidTokens.Spacing.XS)
-                        PodroidCard {
+                        PodroidCard(contentPadding = PaddingValues(start = PodroidTokens.Spacing.LG, end = PodroidTokens.Spacing.LG, top = PodroidTokens.Spacing.SM, bottom = PodroidTokens.Spacing.LG)) {
                         BootModeSelector(
                             selected = vmMode,
                             selectedArch = vmArch,
@@ -1086,6 +1086,7 @@ private fun HomeDataSection(
                 onClick = onNavigateToPortForward,
                 verticalPadding = PodroidTokens.Spacing.MD,
                 minHeight = 0.dp,
+                divider = false,
             )
         }
         }
@@ -1105,8 +1106,17 @@ private fun HomeDataSection(
             }
             PodroidListRow(
                 label = stringResource(R.string.build),
-                value = "v${BuildConfig.VERSION_NAME} · ${if (vmArch == VmArch.X86_64) "x86_64" else "AArch64"} · QEMU ${if (vmArch == VmArch.X86_64) BuildConfig.QEMU_VERSION_X86_64 else BuildConfig.QEMU_VERSION_AARCH64}",
+                value = "v${BuildConfig.VERSION_NAME}",
                 mono = true,
+                labelMaxLines = 1,
+                verticalPadding = PodroidTokens.Spacing.MD,
+                minHeight = 0.dp,
+            )
+            PodroidListRow(
+                label = "QEMU",
+                value = "${if (vmArch == VmArch.X86_64) BuildConfig.QEMU_VERSION_X86_64 else BuildConfig.QEMU_VERSION_AARCH64} · ${if (vmArch == VmArch.X86_64) "x86_64" else "AArch64"}",
+                mono = true,
+                labelMaxLines = 1,
                 verticalPadding = PodroidTokens.Spacing.MD,
                 minHeight = 0.dp,
             )
@@ -1117,6 +1127,7 @@ private fun HomeDataSection(
                 onClick = onNavigateToPortForward,
                 verticalPadding = PodroidTokens.Spacing.MD,
                 minHeight = 0.dp,
+                divider = false,
             )
         }
         }

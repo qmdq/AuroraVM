@@ -44,6 +44,9 @@ fun PodroidListRow(
     onClick: (() -> Unit)? = null,
     divider: Boolean = true,
     valueMaxLines: Int = Int.MAX_VALUE,
+    // A wide value squeezes the label onto two lines ("版/本"). Callers whose
+    // values run long pass 1 so the label stays one line and the value wraps.
+    labelMaxLines: Int = Int.MAX_VALUE,
     verticalPadding: Dp = PodroidTokens.Spacing.MD,
     minHeight: Dp = 48.dp,
     rightSlot: @Composable (() -> Unit)? = null,
@@ -67,6 +70,8 @@ fun PodroidListRow(
                 text = label,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurface,
+                maxLines = labelMaxLines,
+                overflow = if (labelMaxLines < Int.MAX_VALUE) TextOverflow.Ellipsis else TextOverflow.Clip,
                 modifier = Modifier.weight(1f),
             )
             if (rightSlot != null) {

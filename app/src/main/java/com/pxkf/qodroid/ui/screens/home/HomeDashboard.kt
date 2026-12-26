@@ -355,6 +355,10 @@ fun HomeActionPanel(
         modifier = modifier.fillMaxWidth(),
         color = MaterialTheme.colorScheme.background,
     ) {
+        // The bar sits over scrolling content: a hairline says where the page
+        // ends and the bar begins, so a card cut off underneath reads as
+        // "more above" rather than as a rendering glitch.
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         if (vertical) {
             Column(
                 modifier = Modifier.padding(PodroidTokens.Spacing.LG),
