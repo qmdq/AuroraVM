@@ -1,0 +1,84 @@
+--- a/hw/nvme/nvme.h
++++ b/hw/nvme/nvme.h
+@@ -625,6 +625,7 @@
+     uint64_t    dbbuf_dbs;
+     uint64_t    dbbuf_eis;
+     bool        dbbuf_enabled;
++    bool        aurora_cq_inline;
+ 
+     struct {
+         uint32_t acs[256];
+--- a/hw/nvme/ctrl.c
++++ b/hw/nvme/ctrl.c
+@@ -1713,8 +1713,10 @@
+     g_free(hop);
+ }
+ 
+-static void nvme_enqueue_req_completion(NvmeCQueue *cq, NvmeRequest *req)
+-{
++static void nvme_queue_completion(NvmeCQueue *cq, NvmeRequest *req,
++                                  bool allow_inline)
++{
++    NvmeCtrl *n = cq->ctrl;
+     assert(cq->cqid == req->sq->cqid);
+ 
+     /*
+@@ -1747,9 +1749,24 @@
+     nvme_sg_unmap(&req->sg);
+ 
+     QTAILQ_REMOVE(&req->sq->out_req_list, req, entry);
++    bool empty = QTAILQ_EMPTY(&cq->req_list);
+     QTAILQ_INSERT_TAIL(&cq->req_list, req, entry);
+ 
+-    qemu_bh_schedule(cq->bh);
++    /* Reuse the guarded callback. Only send a lone, successful I/O from
++     * the main AioContext; leave batching and other contexts on the BH. */
++    if (allow_inline && empty && cq->head == cq->tail && cq->cqid &&
++        !n->dbbuf_enabled && cq->bh_ctx == qemu_get_aio_context() &&
++        bql_locked() && !DEVICE(n)->mem_reentrancy_guard.engaged_in_io) {
++        trace_aurora_nvme_cq_inline(cq->cqid, nvme_cid(req));
++        aio_bh_call(cq->bh);
++    } else {
++        qemu_bh_schedule(cq->bh);
++    }
++}
++
++static void nvme_enqueue_req_completion(NvmeCQueue *cq, NvmeRequest *req)
++{
++    nvme_queue_completion(cq, req, false);
+ }
+ 
+ static void nvme_process_aers(void *opaque)
+@@ -2364,7 +2381,15 @@
+         nvme_finalize_zoned_write(ns, req);
+     }
+ 
+-    nvme_enqueue_req_completion(nvme_cq(req), req);
++    NvmeCQueue *cq = nvme_cq(req);
++    NvmeRwCmd *rw = (NvmeRwCmd *)&req->cmd;
++    bool allow_inline = cq->ctrl->aurora_cq_inline && !ret && !req->status &&
++                        !ns->params.zoned && !ns->lbaf.ms &&
++                        (req->cmd.opcode == NVME_CMD_READ ||
++                         req->cmd.opcode == NVME_CMD_WRITE) &&
++                        nvme_l2b(ns, le16_to_cpu(rw->nlb) + 1) <= 4 * KiB;
++
++    nvme_queue_completion(cq, req, allow_inline);
+ }
+ 
+ static void nvme_rw_cb(void *opaque, int ret)
+@@ -10099,6 +10124,7 @@
+     DEFINE_PROP_BOOL("legacy-cmb", NvmeCtrl, params.legacy_cmb, false),
+     DEFINE_PROP_BOOL("ioeventfd", NvmeCtrl, params.ioeventfd, false),
+     DEFINE_PROP_BOOL("dbcs", NvmeCtrl, params.dbcs, true),
++    DEFINE_PROP_BOOL("aurora-cq-inline", NvmeCtrl, aurora_cq_inline, false),
+     DEFINE_PROP_UINT8("zoned.zasl", NvmeCtrl, params.zasl, 0),
+     DEFINE_PROP_BOOL("zoned.auto_transition", NvmeCtrl,
+                      params.auto_transition_zones, true),
+--- a/hw/nvme/trace-events
++++ b/hw/nvme/trace-events
+@@ -1,4 +1,5 @@
+ # successful events
++aurora_nvme_cq_inline(uint16_t cq, uint16_t cid) "cq %u cid %u"
+ pci_nvme_irq_msix(uint32_t vector) "raising MSI-X IRQ vector %u"
+ aurora_nvme_irq_issue(uint64_t id, uint16_t cq, uint16_t cid, uint32_t vector, uint64_t cqe_ns, uint64_t issue_ns) "id %"PRIu64" cq %u cid %u vector %u cqe_ns %"PRIu64" issue_ns %"PRIu64
+ pci_nvme_irq_pin(void) "pulsing IRQ pin"
