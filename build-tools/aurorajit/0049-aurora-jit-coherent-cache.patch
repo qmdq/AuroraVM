@@ -1,0 +1,61 @@
+--- a/accel/henge/engine/host/jit_region_linux.c
++++ b/accel/henge/engine/host/jit_region_linux.c
+@@ -7,6 +7,7 @@
+ 
+ #include <errno.h>
+ #include <fcntl.h>
++#include <stdbool.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/auxv.h>
+@@ -104,30 +105,40 @@
+ 
+ #if defined(__aarch64__)
+ static unsigned pair_dline, pair_iline;
++static bool pair_skip_clean, pair_skip_invalidate;
+ 
+ __attribute__((constructor)) static void init_pair_sync(void) {
+     const char *value = getenv("HV_JIT_PAIR_SYNC");
+-    if (!value || strcmp(value, "1")) return;
++    if (!value || (strcmp(value, "1") && strcmp(value, "2"))) return;
+     uint64_t ctr;
+     __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+     pair_dline = 4u << ((ctr >> 16) & 15);
+     pair_iline = 4u << (ctr & 15);
++    if (!strcmp(value, "2")) {
++        pair_skip_clean = (ctr >> 28) & 1;
++        pair_skip_invalidate = (ctr >> 29) & 1;
++    }
+ }
+ 
+ /* Both aliases cover the same bytes. Finish all cleans before any
+  * invalidation and all invalidations before executing the new code. */
+ static void sync_aliases(uintptr_t rx, uintptr_t rw, size_t bytes) {
+     uintptr_t d = pair_dline, i = pair_iline;
+-    for (uintptr_t p = rw & ~(d - 1); p < rw + bytes; p += d)
+-        __asm__ volatile("dc cvau, %0" :: "r"(p) : "memory");
+-    for (uintptr_t p = rx & ~(d - 1); p < rx + bytes; p += d)
+-        __asm__ volatile("dc cvau, %0" :: "r"(p) : "memory");
++    if (!pair_skip_clean) {
++        for (uintptr_t p = rw & ~(d - 1); p < rw + bytes; p += d)
++            __asm__ volatile("dc cvau, %0" :: "r"(p) : "memory");
++        for (uintptr_t p = rx & ~(d - 1); p < rx + bytes; p += d)
++            __asm__ volatile("dc cvau, %0" :: "r"(p) : "memory");
++    }
+     __asm__ volatile("dsb ish" ::: "memory");
+-    for (uintptr_t p = rw & ~(i - 1); p < rw + bytes; p += i)
+-        __asm__ volatile("ic ivau, %0" :: "r"(p) : "memory");
+-    for (uintptr_t p = rx & ~(i - 1); p < rx + bytes; p += i)
+-        __asm__ volatile("ic ivau, %0" :: "r"(p) : "memory");
+-    __asm__ volatile("dsb ish\n\tisb" ::: "memory");
++    if (!pair_skip_invalidate) {
++        for (uintptr_t p = rw & ~(i - 1); p < rw + bytes; p += i)
++            __asm__ volatile("ic ivau, %0" :: "r"(p) : "memory");
++        for (uintptr_t p = rx & ~(i - 1); p < rx + bytes; p += i)
++            __asm__ volatile("ic ivau, %0" :: "r"(p) : "memory");
++        __asm__ volatile("dsb ish" ::: "memory");
++    }
++    __asm__ volatile("isb" ::: "memory");
+ }
+ #endif
+ 
