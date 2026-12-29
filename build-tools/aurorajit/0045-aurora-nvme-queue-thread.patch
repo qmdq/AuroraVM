@@ -1,0 +1,812 @@
+--- a/hw/nvme/nvme.h
++++ b/hw/nvme/nvme.h
+@@ -450,6 +450,7 @@
+     BlockAcctCookie         acct;
+     NvmeSg                  sg;
+     bool                    atomic_write;
++    bool                    resume_io_queues;
+     /* --trace pci_nvme_io_latency only: when the SQ processing took the
+        command and when its completion was queued; 0 when not tracing. */
+     uint64_t                submit_ns;
+@@ -550,6 +551,8 @@
+     QEMUBH      *bh;
+     QEMUBH      *db_bh;     /* deferred CQ head doorbell (iothread only) */
+     AioContext  *bh_ctx;    /* context that runs bh (main loop or iothread) */
++    QEMUBH      *irq_bh;
++    bool        irq_pending;
+     uint32_t    pending_head; /* CQ head doorbell value awaiting db_bh */
+     uint32_t    irq_sample_seq;
+     EventNotifier notifier;
+@@ -698,6 +701,8 @@
+      * device state manipulation stay on the main loop.
+      */
+     struct IOThread *iothread;
++    struct IOThread *queue_iothread;
++    unsigned queue_pause_depth;
+     struct IOThread *io_workers[3];
+     AioContext *io_worker_ctx[4];
+     unsigned num_io_workers;
+--- a/hw/nvme/ctrl.c
++++ b/hw/nvme/ctrl.c
+@@ -326,6 +326,8 @@
+     [NVME_CMD_ZONE_MGMT_RECV]       = NVME_CMD_EFF_CSUPP,
+ };
+ 
++static bool nvme_in_queue_thread(NvmeCtrl *n);
++static MemTxAttrs nvme_dma_attrs(NvmeCtrl *n);
+ static void nvme_process_sq(void *opaque);
+ static void nvme_ctrl_reset(NvmeCtrl *n, NvmeResetType rst);
+ static inline uint64_t nvme_get_timestamp(const NvmeCtrl *n);
+@@ -597,7 +599,8 @@
+         return 0;
+     }
+ 
+-    return pci_dma_read(PCI_DEVICE(n), addr, buf, size);
++    return pci_dma_rw(PCI_DEVICE(n), addr, buf, size,
++                      DMA_DIRECTION_TO_DEVICE, nvme_dma_attrs(n));
+ }
+ 
+ static int nvme_addr_write(NvmeCtrl *n, hwaddr addr, const void *buf, int size)
+@@ -617,7 +620,8 @@
+         return 0;
+     }
+ 
+-    return pci_dma_write(PCI_DEVICE(n), addr, buf, size);
++    return pci_dma_rw(PCI_DEVICE(n), addr, (void *)buf, size,
++                      DMA_DIRECTION_FROM_DEVICE, nvme_dma_attrs(n));
+ }
+ 
+ static bool nvme_nsid_valid(NvmeCtrl *n, uint32_t nsid)
+@@ -696,7 +700,7 @@
+ 
+     if (assert) {
+         n->irq_status |= 1 << vector;
+-    } else if (!n->cq_pending) {
++    } else if (!qatomic_read(&n->cq_pending)) {
+         n->irq_status &= ~(1 << vector);
+     }
+     nvme_irq_check(n);
+@@ -709,6 +713,12 @@
+ static void nvme_irq_assert(NvmeCtrl *n, NvmeCQueue *cq)
+ {
+     PCIDevice *pci = PCI_DEVICE(n);
++
++    if (cq->irq_bh && !bql_locked()) {
++        qatomic_set(&cq->irq_pending, true);
++        qemu_bh_schedule(cq->irq_bh);
++        return;
++    }
+ 
+     if (cq->irq_enabled) {
+         if (msix_enabled(pci)) {
+@@ -726,6 +736,12 @@
+ 
+ static void nvme_irq_deassert(NvmeCtrl *n, NvmeCQueue *cq)
+ {
++    if (cq->irq_bh && !bql_locked()) {
++        qatomic_set(&cq->irq_pending, false);
++        qemu_bh_schedule(cq->irq_bh);
++        return;
++    }
++
+     if (cq->irq_enabled) {
+         if (msix_enabled(PCI_DEVICE(n))) {
+             return;
+@@ -733,6 +749,18 @@
+             assert(cq->vector < 32);
+             nvme_irq_pin_update(n, cq->vector, false);
+         }
++    }
++}
++
++/* PCI interrupt delivery stays under the BQL, including INTx fallback. */
++static void nvme_queue_irq_bh(void *opaque)
++{
++    NvmeCQueue *cq = opaque;
++
++    if (qatomic_read(&cq->irq_pending)) {
++        nvme_irq_assert(cq->ctrl, cq);
++    } else {
++        nvme_irq_deassert(cq->ctrl, cq);
+     }
+ }
+ 
+@@ -784,13 +812,80 @@
+     aio_wait_bh_oneshot(qemu_get_aio_context(), nvme_noop_bh, NULL);
+ }
+ 
++/*
++ * The main loop temporarily owns the queue state during admin operations,
++ * reset, and migration. Stop new SQ/CQ BH work before draining. Existing
++ * block requests deliver their callbacks in the queue thread until drained.
++ */
++static void nvme_queue_thread_pause(NvmeCtrl *n)
++{
++    assert(bql_locked());
++    assert(n->queue_iothread);
++
++    if (n->queue_pause_depth++ != 0) {
++        return;
++    }
++
++    qatomic_set(&n->iothread_parked, true);
++    aio_wait_bh_oneshot(n->iothread_ctx, nvme_noop_bh, NULL);
++    for (unsigned i = 1; i <= NVME_MAX_NAMESPACES; i++) {
++        NvmeNamespace *ns = nvme_ns(n, i);
++
++        if (ns) {
++            nvme_ns_drain(ns);
++        }
++    }
++    aio_wait_bh_oneshot(n->iothread_ctx, nvme_noop_bh, NULL);
++}
++
++static void nvme_queue_thread_resume(NvmeCtrl *n)
++{
++    assert(bql_locked());
++    assert(n->queue_pause_depth);
++
++    if (--n->queue_pause_depth != 0) {
++        return;
++    }
++
++    qatomic_set(&n->iothread_parked, false);
++    for (unsigned i = 1; i < n->num_queues; i++) {
++        NvmeCQueue *cq = n->cq[i];
++
++        if (cq) {
++            qemu_bh_schedule(cq->db_bh);
++            qemu_bh_schedule(cq->bh);
++        }
++        if (n->sq[i]) {
++            qemu_bh_schedule(n->sq[i]->bh);
++        }
++    }
++}
++
++/*
++ * The worker must not enter MMIO handlers, which can acquire the BQL while
++ * the main loop is waiting at a queue-thread barrier.
++ */
++static bool nvme_in_queue_thread(NvmeCtrl *n)
++{
++    return n->queue_iothread &&
++           qemu_get_current_aio_context() == n->iothread_ctx;
++}
++
++static MemTxAttrs nvme_dma_attrs(NvmeCtrl *n)
++{
++    MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
++
++    attrs.memory = nvme_in_queue_thread(n);
++    return attrs;
++}
++
+ static void nvme_cq_ack_if_empty(NvmeCQueue *cq, bool was_pending)
+ {
+     if (!was_pending || cq->head != cq->tail || !cq->irq_enabled) {
+         return;
+     }
+ 
+-    cq->ctrl->cq_pending--;
++    qatomic_dec(&cq->ctrl->cq_pending);
+     nvme_irq_deassert(cq->ctrl, cq);
+ }
+ 
+@@ -798,6 +893,7 @@
+ {
+     req->ns = NULL;
+     req->opaque = NULL;
++    req->resume_io_queues = false;
+     req->aiocb = NULL;
+     memset(&req->cqe, 0x0, sizeof(req->cqe));
+     req->status = NVME_SUCCESS;
+@@ -807,6 +903,7 @@
+ {
+     if (dma) {
+         pci_dma_sglist_init(&sg->qsg, PCI_DEVICE(n), 0);
++        sg->qsg.memory_only = nvme_in_queue_thread(n);
+         sg->flags = NVME_SG_DMA;
+     } else {
+         qemu_iovec_init(&sg->iov, 0);
+@@ -1460,7 +1557,7 @@
+     assert(sg->flags & NVME_SG_ALLOC);
+ 
+     if (sg->flags & NVME_SG_DMA) {
+-        const MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
++        const MemTxAttrs attrs = nvme_dma_attrs(n);
+         dma_addr_t residual;
+ 
+         if (dir == NVME_TX_DIRECTION_TO_DEVICE) {
+@@ -1635,13 +1732,13 @@
+     trace_pci_nvme_update_cq_eventidx(cq->cqid, cq->head);
+ 
+     stl_le_pci_dma(PCI_DEVICE(cq->ctrl), cq->ei_addr, cq->head,
+-                   MEMTXATTRS_UNSPECIFIED);
++                   nvme_dma_attrs(cq->ctrl));
+ }
+ 
+ static void nvme_update_cq_head(NvmeCQueue *cq)
+ {
+     ldl_le_pci_dma(PCI_DEVICE(cq->ctrl), cq->db_addr, &cq->head,
+-                   MEMTXATTRS_UNSPECIFIED);
++                   nvme_dma_attrs(cq->ctrl));
+ 
+     trace_pci_nvme_update_cq_head(cq->cqid, cq->head);
+ }
+@@ -1652,13 +1749,21 @@
+     NvmeCtrl *n = cq->ctrl;
+     NvmeRequest *req, *next;
+     bool pending = cq->head != cq->tail;
+-    bool profile = cq->cqid && !pending && cq->irq_enabled &&
++    bool profile = !cq->irq_bh && cq->cqid && !pending && cq->irq_enabled &&
+                    trace_event_get_state(TRACE_AURORA_NVME_IRQ_ISSUE) &&
+                    !(cq->irq_sample_seq++ & 31);
+     uint64_t cqe_ns = 0;
+     unsigned posted = 0;
+     uint16_t sample_cid = 0;
+     int ret;
++
++    if (nvme_in_queue_thread(n)) {
++        if (qatomic_read(&n->iothread_parked) ||
++            QTAILQ_EMPTY(&cq->req_list)) {
++            return;
++        }
++        trace_aurora_nvme_queue_cq(cq->cqid, qemu_get_thread_id());
++    }
+ 
+     QTAILQ_FOREACH_SAFE(req, &cq->req_list, entry, next) {
+         NvmeSQueue *sq;
+@@ -1689,8 +1794,8 @@
+         req->cqe.status = cpu_to_le16((req->status << 1) | cq->phase);
+         req->cqe.sq_head = cpu_to_le16(sq->head);
+         addr = cq->dma_addr + (cq->tail << NVME_CQES);
+-        ret = pci_dma_write(PCI_DEVICE(n), addr, (void *)&req->cqe,
+-                            sizeof(req->cqe));
++        ret = pci_dma_rw(PCI_DEVICE(n), addr, &req->cqe, sizeof(req->cqe),
++                          DMA_DIRECTION_FROM_DEVICE, nvme_dma_attrs(n));
+         if (ret) {
+             trace_pci_nvme_err_addr_write(addr);
+             trace_pci_nvme_err_cfs();
+@@ -1719,7 +1824,8 @@
+ 
+         nvme_inc_cq_tail(cq);
+ 
+-        if (QTAILQ_EMPTY(&sq->req_list) && !nvme_sq_empty(sq)) {
++        if (QTAILQ_EMPTY(&sq->req_list) && !nvme_sq_empty(sq) &&
++            !(n->queue_iothread && qatomic_read(&n->iothread_parked))) {
+             qemu_bh_schedule(sq->bh);
+         }
+ 
+@@ -1727,7 +1833,7 @@
+     }
+     if (cq->tail != cq->head) {
+         if (cq->irq_enabled && !pending) {
+-            n->cq_pending++;
++            qatomic_inc(&n->cq_pending);
+         }
+ 
+         if (posted == 1 && msix_enabled(PCI_DEVICE(n))) {
+@@ -1782,6 +1888,11 @@
+         return;
+     }
+ 
++    if (req->resume_io_queues) {
++        req->resume_io_queues = false;
++        nvme_queue_thread_resume(n);
++    }
++
+     trace_pci_nvme_enqueue_req_completion(nvme_cid(req), cq->cqid,
+                                           le32_to_cpu(req->cqe.result),
+                                           le32_to_cpu(req->cqe.dw1),
+@@ -1808,7 +1919,8 @@
+         bql_locked() && !DEVICE(n)->mem_reentrancy_guard.engaged_in_io) {
+         trace_aurora_nvme_cq_inline(cq->cqid, nvme_cid(req));
+         aio_bh_call(cq->bh);
+-    } else {
++    } else if (!cq->cqid || !n->queue_iothread ||
++               !qatomic_read(&n->iothread_parked)) {
+         qemu_bh_schedule(cq->bh);
+     }
+ }
+@@ -5153,7 +5265,8 @@
+         return NVME_INVALID_QID | NVME_DNR;
+     }
+ 
+-    if (n->iothread_ctx && qemu_get_current_aio_context() != n->iothread_ctx) {
++    if (n->iothread_ctx && !n->queue_iothread &&
++        qemu_get_current_aio_context() != n->iothread_ctx) {
+         NvmeQueueOp op = { .n = n, .req = req };
+ 
+         /* I/O queue state belongs to the iothread. */
+@@ -5878,6 +5991,10 @@
+ 
+     n->cq[cq->cqid] = NULL;
+     qemu_bh_delete(cq->bh);
++    if (cq->irq_bh) {
++        qemu_bh_delete(cq->irq_bh);
++        cq->irq_bh = NULL;
++    }
+     if (cq->db_bh) {
+         qemu_bh_delete(cq->db_bh);
+         cq->db_bh = NULL;
+@@ -5916,7 +6033,8 @@
+         return NVME_INVALID_CQID | NVME_DNR;
+     }
+ 
+-    if (n->iothread_ctx && qemu_get_current_aio_context() != n->iothread_ctx) {
++    if (n->iothread_ctx && !n->queue_iothread &&
++        qemu_get_current_aio_context() != n->iothread_ctx) {
+         NvmeQueueOp op = { .n = n, .req = req };
+ 
+         /* I/O queue state belongs to the iothread. */
+@@ -5931,7 +6049,7 @@
+     }
+ 
+     if (cq->irq_enabled && cq->tail != cq->head) {
+-        n->cq_pending--;
++        qatomic_dec(&n->cq_pending);
+     }
+ 
+     nvme_irq_deassert(n, cq);
+@@ -5972,7 +6090,11 @@
+                                 ? &DEVICE(cq->ctrl)->mem_reentrancy_guard
+                                 : NULL);
+     if (cq->bh_ctx != qemu_get_aio_context()) {
++        cq->pending_head = UINT32_MAX;
+         cq->db_bh = aio_bh_new(cq->bh_ctx, nvme_cq_doorbell_bh, cq);
++        if (n->queue_iothread && cq->irq_enabled) {
++            cq->irq_bh = qemu_bh_new(nvme_queue_irq_bh, cq);
++        }
+     }
+ }
+ 
+@@ -8118,12 +8240,34 @@
+     return NVME_INVALID_OPCODE | NVME_DNR;
+ }
+ 
++static uint16_t nvme_dispatch_admin(NvmeCtrl *n, NvmeRequest *req)
++{
++    uint8_t opcode = req->cmd.opcode;
++    uint16_t status;
++
++    if (!n->queue_iothread || opcode == NVME_ADM_CMD_ABORT ||
++        opcode == NVME_ADM_CMD_ASYNC_EV_REQ) {
++        return nvme_admin_cmd(n, req);
++    }
++
++    nvme_queue_thread_pause(n);
++    status = nvme_admin_cmd(n, req);
++
++    /* An asynchronous Format owns namespace state until its completion. */
++    if (opcode == NVME_ADM_CMD_FORMAT_NVM && status == NVME_NO_COMPLETE) {
++        req->resume_io_queues = true;
++    } else {
++        nvme_queue_thread_resume(n);
++    }
++    return status;
++}
++
+ static void nvme_update_sq_eventidx(const NvmeSQueue *sq)
+ {
+     trace_pci_nvme_update_sq_eventidx(sq->sqid, sq->tail);
+ 
+     stl_le_pci_dma(PCI_DEVICE(sq->ctrl), sq->ei_addr, sq->tail,
+-                   MEMTXATTRS_UNSPECIFIED);
++                   nvme_dma_attrs(sq->ctrl));
+ }
+ 
+ static void nvme_update_sq_tail(NvmeSQueue *sq)
+@@ -8131,7 +8275,7 @@
+     uint32_t tail;
+ 
+     ldl_le_pci_dma(PCI_DEVICE(sq->ctrl), sq->db_addr, &tail,
+-                   MEMTXATTRS_UNSPECIFIED);
++                   nvme_dma_attrs(sq->ctrl));
+     qatomic_set(&sq->tail, tail);
+ 
+     trace_pci_nvme_update_sq_tail(sq->sqid, tail);
+@@ -8292,12 +8436,21 @@
+      * coroutine in the submitting AioContext.
+      */
+     assert(bql_locked() || sq->bh_ctx != qemu_get_aio_context());
++    bool threaded_queue = nvme_in_queue_thread(n);
++
++    if (threaded_queue && qatomic_read(&n->iothread_parked)) {
++        return;
++    }
+ 
+     if (n->dbbuf_enabled) {
+         nvme_update_sq_tail(sq);
+     }
+ 
+-    while (!(nvme_sq_empty(sq) || QTAILQ_EMPTY(&sq->req_list))) {
++    if (threaded_queue && !nvme_sq_empty(sq)) {
++        trace_aurora_nvme_queue_sq(sq->sqid, qemu_get_thread_id());
++    }
++    while (!nvme_sq_empty(sq) && !QTAILQ_EMPTY(&sq->req_list) &&
++           !(threaded_queue && qatomic_read(&n->iothread_parked))) {
+         NvmeAtomic *atomic;
+         bool cmd_is_atomic;
+ 
+@@ -8346,7 +8499,7 @@
+         }
+ 
+         status = sq->sqid ? nvme_io_cmd(n, req) :
+-            nvme_admin_cmd(n, req);
++            nvme_dispatch_admin(n, req);
+         if (status != NVME_NO_COMPLETE) {
+             req->status = status;
+             nvme_enqueue_req_completion(cq, req);
+@@ -8401,23 +8554,20 @@
+ {
+     PCIDevice *pci_dev = PCI_DEVICE(n);
+     NvmeSecCtrlEntry *sctrl;
+-    NvmeNamespace *ns;
+     int i;
+ 
+-    for (i = 1; i <= NVME_MAX_NAMESPACES; i++) {
+-        ns = nvme_ns(n, i);
+-        if (!ns) {
+-            continue;
+-        }
+-
+-        nvme_ns_drain(ns);
+-    }
+-
+-    /*
+-     * The iothread may still hold queued SQ/CQE work for the I/O queues.
+-     * Wait for it and stop new doorbell work before the queues are freed.
+-     */
+-    nvme_iothread_quiesce(n, true);
++    if (n->queue_iothread) {
++        nvme_queue_thread_pause(n);
++    } else {
++        for (i = 1; i <= NVME_MAX_NAMESPACES; i++) {
++            NvmeNamespace *ns = nvme_ns(n, i);
++
++            if (ns) {
++                nvme_ns_drain(ns);
++            }
++        }
++        nvme_iothread_quiesce(n, true);
++    }
+ 
+     /*
+      * Cancel and wait out every inflight command on every queue first. A
+@@ -8481,7 +8631,7 @@
+     stl_le_p(&n->bar.intms, 0);
+     stl_le_p(&n->bar.intmc, 0);
+     /* The old CQs are gone. Their pending state cannot survive CC.EN=0. */
+-    n->cq_pending = 0;
++    qatomic_set(&n->cq_pending, 0);
+     n->irq_status = 0;
+     nvme_irq_check(n);
+     stl_le_p(&n->bar.cc, 0);
+@@ -8489,13 +8639,21 @@
+     n->dbbuf_dbs = 0;
+     n->dbbuf_eis = 0;
+     n->dbbuf_enabled = false;
+-    n->iothread_parked = false;
++    if (n->queue_iothread) {
++        nvme_queue_thread_resume(n);
++    } else {
++        n->iothread_parked = false;
++    }
+ }
+ 
+ static void nvme_ctrl_shutdown(NvmeCtrl *n)
+ {
+     NvmeNamespace *ns;
+     int i;
++
++    if (n->queue_iothread) {
++        nvme_queue_thread_pause(n);
++    }
+ 
+     if (n->pmr.dev) {
+         memory_region_msync(&n->pmr.dev->mr, 0, n->pmr.dev->size);
+@@ -8508,6 +8666,10 @@
+         }
+ 
+         nvme_ns_shutdown(ns);
++    }
++
++    if (n->queue_iothread) {
++        nvme_queue_thread_resume(n);
+     }
+ }
+ 
+@@ -8909,7 +9071,16 @@
+ {
+     NvmeCQueue *cq = opaque;
+     NvmeCtrl *n = cq->ctrl;
+-    uint32_t head = qatomic_read(&cq->pending_head);
++
++    if (nvme_in_queue_thread(n) && qatomic_read(&n->iothread_parked)) {
++        return;
++    }
++
++    uint32_t head = qatomic_xchg(&cq->pending_head, UINT32_MAX);
++    if (head == UINT32_MAX) {
++        return;
++    }
++
+     bool was_pending = cq->head != cq->tail;
+ 
+     /* scheduled deferred cqe posting if queue was previously full */
+@@ -8994,7 +9165,9 @@
+ 
+         if (cq->db_bh) {
+             qatomic_set(&cq->pending_head, new_head);
+-            qemu_bh_schedule(cq->db_bh);
++            if (!n->queue_iothread || !qatomic_read(&n->iothread_parked)) {
++                qemu_bh_schedule(cq->db_bh);
++            }
+             return;
+         }
+ 
+@@ -9072,7 +9245,10 @@
+             stl_le_pci_dma(pci, sq->db_addr, sq->tail, MEMTXATTRS_UNSPECIFIED);
+         }
+ 
+-        qemu_bh_schedule(sq->bh);
++        if (!sq->sqid || !n->queue_iothread ||
++            !qatomic_read(&n->iothread_parked)) {
++            qemu_bh_schedule(sq->bh);
++        }
+     }
+ }
+ 
+@@ -10043,6 +10219,16 @@
+     };
+     unsigned count = threads[2] || threads[3] ? 4 : threads[1] ? 2 : 0;
+ 
++    if (n->queue_iothread) {
++        if (!count || !n->namespace.blkconf.blk || n->subsys ||
++            n->params.sriov_max_vfs) {
++            error_setg(errp, "NVMe queue IOThread requires a controller drive "
++                       "and two or four block IOThreads");
++            return false;
++        }
++        n->iothread_ctx = iothread_get_aio_context(n->queue_iothread);
++    }
++
+     if (!count) {
+         if (threads[0]) {
+             n->iothread_ctx = iothread_get_aio_context(threads[0]);
+@@ -10057,6 +10243,10 @@
+         }
+         AioContext *ctx = iothread_get_aio_context(threads[i]);
+ 
++        if (ctx == n->iothread_ctx) {
++            error_setg(errp, "The NVMe queue and block IOThreads must differ");
++            return false;
++        }
+         for (unsigned j = 0; j < i; j++) {
+             if (n->io_worker_ctx[j] == ctx) {
+                 error_setg(errp, "NVMe IOThread links must be distinct");
+@@ -10065,10 +10255,6 @@
+         }
+         n->io_worker_ctx[i] = ctx;
+     }
+-    /*
+-     * Keep controller state and SQ/CQ callbacks under the BQL in mapped mode.
+-     * Multiple AioContexts only execute the independent block coroutines.
+-     */
+     n->num_io_workers = count;
+     return true;
+ }
+@@ -10137,7 +10323,7 @@
+          * serialise with the vCPUs on the main loop. The admin queue keeps
+          * running on the main loop; its (rare) block completions hop back.
+          */
+-        if (n->iothread_ctx &&
++        if (n->iothread_ctx && !n->queue_iothread &&
+             blk_set_aio_context(ns->blkconf.blk, n->iothread_ctx, errp) < 0) {
+             error_prepend(errp, "nvme: cannot attach drive to iothread: ");
+             return;
+@@ -10159,7 +10345,7 @@
+ 
+     nvme_ctrl_reset(n, NVME_RESET_FUNCTION);
+ 
+-    if (n->iothread_ctx && n->namespace.blkconf.blk) {
++    if (n->iothread_ctx && !n->queue_iothread && n->namespace.blkconf.blk) {
+         blk_set_aio_context(n->namespace.blkconf.blk,
+                             qemu_get_aio_context(), NULL);
+     }
+@@ -10217,6 +10403,8 @@
+     DEFINE_BLOCK_PROPERTIES(NvmeCtrl, namespace.blkconf),
+     DEFINE_PROP_LINK("iothread", NvmeCtrl, iothread, TYPE_IOTHREAD,
+                      IOThread *),
++    DEFINE_PROP_LINK("aurora-queue-iothread", NvmeCtrl, queue_iothread,
++                     TYPE_IOTHREAD, IOThread *),
+     DEFINE_PROP_LINK("aurora-iothread2", NvmeCtrl, io_workers[0], TYPE_IOTHREAD,
+                      IOThread *),
+     DEFINE_PROP_LINK("aurora-iothread3", NvmeCtrl, io_workers[1], TYPE_IOTHREAD,
+@@ -10651,7 +10839,7 @@
+     return true;
+ }
+ 
+-static bool nvme_ctrl_pre_save(void *opaque, Error **errp)
++static bool nvme_ctrl_save_queues(void *opaque, Error **errp)
+ {
+     NvmeCtrl *n = opaque;
+     int i;
+@@ -10793,7 +10981,31 @@
+     return true;
+ }
+ 
+-static bool nvme_ctrl_post_load(void *opaque, int version_id, Error **errp)
++static bool nvme_ctrl_pre_save(void *opaque, Error **errp)
++{
++    NvmeCtrl *n = opaque;
++
++    if (n->queue_iothread) {
++        nvme_queue_thread_pause(n);
++    }
++    bool saved = nvme_ctrl_save_queues(opaque, errp);
++
++    if (!saved && n->queue_iothread) {
++        nvme_queue_thread_resume(n);
++    }
++    return saved;
++}
++
++static void nvme_ctrl_post_save(void *opaque)
++{
++    NvmeCtrl *n = opaque;
++
++    if (n->queue_iothread) {
++        nvme_queue_thread_resume(n);
++    }
++}
++
++static bool nvme_ctrl_load_queues(void *opaque, int version_id, Error **errp)
+ {
+     NvmeCtrl *n = opaque;
+     int i;
+@@ -10979,11 +11191,27 @@
+     return true;
+ }
+ 
++static bool nvme_ctrl_post_load(void *opaque, int version_id, Error **errp)
++{
++    NvmeCtrl *n = opaque;
++
++    if (n->queue_iothread) {
++        nvme_queue_thread_pause(n);
++    }
++    bool loaded = nvme_ctrl_load_queues(opaque, version_id, errp);
++
++    if (n->queue_iothread) {
++        nvme_queue_thread_resume(n);
++    }
++    return loaded;
++}
++
+ static const VMStateDescription nvme_vmstate = {
+     .name = "nvme",
+     .minimum_version_id = 1,
+     .version_id = 1,
+     .pre_save_errp = nvme_ctrl_pre_save,
++    .post_save = nvme_ctrl_post_save,
+     .post_load_errp = nvme_ctrl_post_load,
+     .fields = (const VMStateField[]) {
+         VMSTATE_PCI_DEVICE(parent_obj, NvmeCtrl),
+@@ -11098,6 +11326,10 @@
+      */
+     for (i = 0; i < NVME_MAX_CONTROLLERS; i++) {
+         NvmeCtrl *ctrl = nvme_subsys_ctrl(subsys, i);
++        if (ctrl && ctrl->queue_iothread) {
++            error_setg(errp, "NVMe queue IOThread uses the controller namespace");
++            return;
++        }
+         if (!ctrl || !ctrl->qs_created) {
+             continue;
+         }
+--- a/include/system/dma.h
++++ b/include/system/dma.h
+@@ -36,6 +36,7 @@
+ 
+ struct QEMUSGList {
+     ScatterGatherEntry *sg;
++    bool memory_only;
+     int nsg;
+     int nalloc;
+     dma_addr_t size;
+--- a/system/dma-helpers.c
++++ b/system/dma-helpers.c
+@@ -30,6 +30,7 @@
+                       AddressSpace *as)
+ {
+     qsg->sg = g_new(ScatterGatherEntry, alloc_hint);
++    qsg->memory_only = false;
+     qsg->nsg = 0;
+     qsg->nalloc = alloc_hint;
+     qsg->size = 0;
+@@ -69,6 +70,7 @@
+     dma_addr_t sg_cur_byte;
+     QEMUIOVector iov;
+     QEMUBH *bh;
++    bool map_failed;
+     DMAIOFunc *io_func;
+     void *io_func_opaque;
+ } DMAAIOCB;
+@@ -82,7 +84,7 @@
+     assert(!dbs->acb && dbs->bh);
+     qemu_bh_delete(dbs->bh);
+     dbs->bh = NULL;
+-    dma_blk_cb(dbs, 0);
++    dma_blk_cb(dbs, dbs->map_failed ? -EFAULT : 0);
+ }
+ 
+ static void dma_blk_unmap(DMAAIOCB *dbs)
+@@ -135,7 +137,15 @@
+         cur_addr = dbs->sg->sg[dbs->sg_cur_index].base + dbs->sg_cur_byte;
+         cur_len = dbs->sg->sg[dbs->sg_cur_index].len - dbs->sg_cur_byte;
+         mem = dma_memory_map(dbs->sg->as, cur_addr, &cur_len, dbs->dir,
+-                             MEMTXATTRS_UNSPECIFIED);
++                             (MemTxAttrs){ .unspecified = 1,
++                                           .memory = dbs->sg->memory_only });
++        if (!mem && dbs->sg->memory_only) {
++            /* Complete after the submitter has installed its AIOCB. */
++            dbs->map_failed = true;
++            dbs->bh = aio_bh_new(ctx, reschedule_dma, dbs);
++            qemu_bh_schedule(dbs->bh);
++            return;
++        }
+         /*
+          * Make reads deterministic in icount mode. Windows sometimes issues
+          * disk read requests with overlapping SGs. It leads
+@@ -197,11 +207,15 @@
+     }
+ 
+     if (dbs->bh) {
+-        address_space_unregister_map_client(dbs->sg->as, dbs->bh);
++        if (!dbs->map_failed) {
++            address_space_unregister_map_client(dbs->sg->as, dbs->bh);
++        }
+         qemu_bh_delete(dbs->bh);
+         dbs->bh = NULL;
+     }
+-    if (dbs->common.cb) {
++    if (dbs->map_failed) {
++        dma_complete(dbs, -ECANCELED);
++    } else if (dbs->common.cb) {
+         dbs->common.cb(dbs->common.opaque, -ECANCELED);
+     }
+ }
+@@ -232,6 +246,7 @@
+     dbs->io_func = io_func;
+     dbs->io_func_opaque = io_func_opaque;
+     dbs->bh = NULL;
++    dbs->map_failed = false;
+     qemu_iovec_init(&dbs->iov, sg->nsg);
+     dma_blk_cb(dbs, 0);
+     return &dbs->common;
+--- a/system/physmem.c
++++ b/system/physmem.c
+@@ -3724,6 +3724,13 @@
+     fv = address_space_to_flatview(as);
+     mr = flatview_translate(fv, addr, &xlat, &l, is_write, attrs);
+ 
++    if (attrs.memory &&
++        (!memory_region_is_ram(mr) ||
++         !memory_access_is_direct(mr, is_write, attrs))) {
++        *plen = 0;
++        return NULL;
++    }
++
+     if (!memory_access_is_direct(mr, is_write, attrs)) {
+         size_t used = qatomic_read(&as->bounce_buffer_size);
+         for (;;) {
+--- a/hw/nvme/trace-events
++++ b/hw/nvme/trace-events
+@@ -1,4 +1,6 @@
+ # successful events
++aurora_nvme_queue_sq(uint16_t sqid, int tid) "sq %u tid %d"
++aurora_nvme_queue_cq(uint16_t cqid, int tid) "cq %u tid %d"
+ aurora_nvme_fua_flush(uint16_t cid) "cid %u"
+ aurora_nvme_cq_inline(uint16_t cq, uint16_t cid) "cq %u cid %u"
+ pci_nvme_irq_msix(uint32_t vector) "raising MSI-X IRQ vector %u"
