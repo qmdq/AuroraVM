@@ -1,0 +1,36 @@
+--- a/accel/henge/henge-accel-ops.c
++++ b/accel/henge/henge-accel-ops.c
+@@ -706,6 +706,9 @@
+      * device/vCPU work. Legacy bounded polling remains an explicit A/B knob. */
+     int64_t poll_ns = poll_env ? strtoll(poll_env, NULL, 0) : 0;
+     poll_ns = MAX(0, MIN(poll_ns, 100000));
++    const char *wfi_poll = getenv("AURORA_WFI_POLL_US");
++    const int64_t wfi_poll_ns = wfi_poll ?
++        CLAMP(strtoll(wfi_poll, NULL, 10), 0, 100) * 1000 : 0;
+     /*
+      * Per-vCPU exit tally, for one question only: is this vCPU looping
+      * without making progress?
+@@ -1180,6 +1183,23 @@
+              * (parking, halting, kick handling) needs no snapshot, and the
+              * engine re-reads the level when it is next entered. */
+             henge_dispatch_exit(cs, r);
++            if (r == HENGE_EXIT_WFI && wfi_poll_ns && !henge_auth_active() &&
++                cpu_can_run(cs) && cpu_thread_is_idle(cs)) {
++                int64_t deadline = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + wfi_poll_ns;
++
++                /* Device completion can assert the line while this vCPU
++                 * stays runnable. Read only the host-owned atomic IRQ lines
++                 * off the BQL; the event loop still handles parking. */
++                bql_unlock();
++                do {
++                    if (henge_irq_line_get(NULL, cs->cpu_index, 0) ||
++                        henge_irq_line_get(NULL, cs->cpu_index, 1)) {
++                        break;
++                    }
++                    __asm__ volatile("yield" ::: "memory");
++                } while (qemu_clock_get_ns(QEMU_CLOCK_REALTIME) < deadline);
++                bql_lock();
++            }
+         }
+     } while (!cs->unplug || cpu_can_run(cs));
+ 
