@@ -1,0 +1,202 @@
+--- /dev/null
++++ b/include/qemu/aurora-nvme-trace.h
+@@ -0,0 +1,8 @@
++/*
++ * A host-only trace ID passed through synchronous MSI-X/ITS dispatch.
++ * Zero denotes an unsampled notification. This never affects interrupt state.
++ */
++#ifndef QEMU_AURORA_NVME_TRACE_H
++#define QEMU_AURORA_NVME_TRACE_H
++extern _Thread_local uint64_t aurora_nvme_irq_trace_id;
++#endif
+--- a/util/qemu-timer.c
++++ b/util/qemu-timer.c
+@@ -23,6 +23,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "qemu/aurora-nvme-trace.h"
+ #include "qemu/main-loop.h"
+ #include "qemu/timer.h"
+ #include "qemu/lockable.h"
+@@ -35,6 +36,8 @@
+ #ifdef CONFIG_POSIX
+ #include <pthread.h>
+ #endif
++
++_Thread_local uint64_t aurora_nvme_irq_trace_id;
+ 
+ #ifdef CONFIG_PPOLL
+ #include <poll.h>
+--- a/hw/nvme/ctrl.c
++++ b/hw/nvme/ctrl.c
+@@ -216,6 +216,7 @@
+ #include "migration/vmstate.h"
+ #include "qemu/aio-wait.h"
+ #include "qemu/timer.h"
++#include "qemu/aurora-nvme-trace.h"
+ 
+ #include "nvme.h"
+ #include "dif.h"
+@@ -1602,6 +1603,12 @@
+     NvmeCtrl *n = cq->ctrl;
+     NvmeRequest *req, *next;
+     bool pending = cq->head != cq->tail;
++    bool profile = cq->cqid && !pending && cq->irq_enabled &&
++                   trace_event_get_state(TRACE_AURORA_NVME_IRQ_ISSUE) &&
++                   !(cq->irq_sample_seq++ & 31);
++    uint64_t cqe_ns = 0;
++    unsigned posted = 0;
++    uint16_t sample_cid = 0;
+     int ret;
+ 
+     QTAILQ_FOREACH_SAFE(req, &cq->req_list, entry, next) {
+@@ -1642,6 +1649,11 @@
+             break;
+         }
+ 
++        if (profile && ++posted == 1) {
++            cqe_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++            sample_cid = le16_to_cpu(req->cqe.cid);
++        }
++
+         /* How long the command took end to end: the device and block layer
+            (dev_ns), and the extra wait for this completion-queue BH (the
+            rest of post_ns). Both only when the trace event is enabled. */
+@@ -1669,7 +1681,20 @@
+             n->cq_pending++;
+         }
+ 
+-        nvme_irq_assert(n, cq);
++        if (posted == 1 && msix_enabled(PCI_DEVICE(n))) {
++            static uint64_t next_trace_id;
++            uint64_t old_trace_id = aurora_nvme_irq_trace_id;
++            uint64_t trace_id = qatomic_fetch_inc(&next_trace_id) + 1;
++            uint64_t issue_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++
++            aurora_nvme_irq_trace_id = trace_id;
++            nvme_irq_assert(n, cq);
++            aurora_nvme_irq_trace_id = old_trace_id;
++            trace_aurora_nvme_irq_issue(trace_id, cq->cqid, sample_cid, cq->vector,
++                                       cqe_ns, issue_ns);
++        } else {
++            nvme_irq_assert(n, cq);
++        }
+     }
+ }
+ 
+--- a/hw/nvme/nvme.h
++++ b/hw/nvme/nvme.h
+@@ -551,6 +551,7 @@
+     QEMUBH      *db_bh;     /* deferred CQ head doorbell (iothread only) */
+     AioContext  *bh_ctx;    /* context that runs bh (main loop or iothread) */
+     uint32_t    pending_head; /* CQ head doorbell value awaiting db_bh */
++    uint32_t    irq_sample_seq;
+     EventNotifier notifier;
+     bool        ioeventfd_enabled;
+     QTAILQ_HEAD(, NvmeSQueue) sq_list;
+--- a/hw/nvme/trace-events
++++ b/hw/nvme/trace-events
+@@ -1,5 +1,6 @@
+ # successful events
+ pci_nvme_irq_msix(uint32_t vector) "raising MSI-X IRQ vector %u"
++aurora_nvme_irq_issue(uint64_t id, uint16_t cq, uint16_t cid, uint32_t vector, uint64_t cqe_ns, uint64_t issue_ns) "id %"PRIu64" cq %u cid %u vector %u cqe_ns %"PRIu64" issue_ns %"PRIu64
+ pci_nvme_irq_pin(void) "pulsing IRQ pin"
+ pci_nvme_irq_masked(void) "IRQ is masked"
+ pci_nvme_dma_read(uint64_t prp1, uint64_t prp2) "DMA read, prp1=0x%"PRIx64" prp2=0x%"PRIx64""
+--- a/include/hw/intc/arm_gicv3_common.h
++++ b/include/hw/intc/arm_gicv3_common.h
+@@ -133,6 +133,9 @@
+     qemu_irq parent_vfiq;
+     qemu_irq parent_nmi;
+     qemu_irq parent_vnmi;
++
++    /* Host-only profiling token: trace ID in high bits, LPI ID in low 16. */
++    uint64_t aurora_lpi_sample;
+ 
+     /* Redistributor */
+     uint32_t level;                  /* Current IRQ level */
+--- a/hw/intc/arm_gicv3_redist.c
++++ b/hw/intc/arm_gicv3_redist.c
+@@ -15,6 +15,8 @@
+ #include "qemu/rcu.h"
+ #include "system/memory_cached.h"
+ #include "trace.h"
++#include "qemu/aurora-nvme-trace.h"
++#include "qemu/timer.h"
+ #include "gicv3_internal.h"
+ 
+ static uint32_t mask_group(GICv3CPUState *cs, MemTxAttrs attrs)
+@@ -876,6 +878,13 @@
+      * the irq being activated or deactivated.
+      */
+     uint64_t lpipt_baddr;
++    uint64_t tag = qatomic_read(&cs->aurora_lpi_sample);
++    uint64_t trace_id = level ? aurora_nvme_irq_trace_id : 0;
++    uint64_t pending_ns = 0;
++
++    if (tag && (uint16_t)tag == irq) {
++        qatomic_cmpxchg(&cs->aurora_lpi_sample, tag, 0);
++    }
+ 
+     lpipt_baddr = cs->gicr_pendbaser & R_GICR_PENDBASER_PHYADDR_MASK;
+     if (!set_pending_table_bit(cs, lpipt_baddr, irq, level)) {
+@@ -888,8 +897,16 @@
+      * just set hpplpi.prio and .irq without doing a full rescan
+      */
+     if (level) {
++        if (trace_id && trace_event_get_state(TRACE_AURORA_NVME_IRQ_PENDING)) {
++            pending_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++            qatomic_set(&cs->aurora_lpi_sample, (trace_id << 16) | (uint16_t)irq);
++        }
+         gicv3_redist_check_lpi_priority(cs, irq);
+         gicv3_redist_update(cs);
++        if (pending_ns) {
++            trace_aurora_nvme_irq_pending(trace_id, gicv3_redist_affid(cs),
++                                         irq, pending_ns);
++        }
+     } else {
+         if (irq == cs->hpplpi.irq) {
+             gicv3_redist_update_lpi(cs);
+--- a/hw/intc/arm_gicv3_cpuif.c
++++ b/hw/intc/arm_gicv3_cpuif.c
+@@ -16,6 +16,7 @@
+ #include "qemu/bitops.h"
+ #include "qemu/log.h"
+ #include "qemu/main-loop.h"
++#include "qemu/timer.h"
+ #include "qapi/error.h"
+ #include "trace.h"
+ #include "gicv3_internal.h"
+@@ -1303,7 +1304,20 @@
+         if (cs->hppi.nmi && env->cp15.sctlr_el[el] & SCTLR_NMI) {
+             intid = INTID_NMI;
+         } else {
++            uint64_t tag = qatomic_read(&cs->aurora_lpi_sample);
++            uint64_t iar_ns = 0;
++
++            if (tag && (uint16_t)tag == intid &&
++                qatomic_cmpxchg(&cs->aurora_lpi_sample, tag, 0) == tag &&
++                trace_event_get_state(TRACE_AURORA_NVME_IRQ_IAR)) {
++                iar_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++            }
+             icc_activate_irq(cs, intid);
++            if (iar_ns) {
++                trace_aurora_nvme_irq_iar(tag >> 16, gicv3_redist_affid(cs),
++                                          intid, iar_ns,
++                                          qemu_clock_get_ns(QEMU_CLOCK_REALTIME));
++            }
+         }
+     }
+ 
+--- a/hw/intc/trace-events
++++ b/hw/intc/trace-events
+@@ -130,6 +130,8 @@
+ gicv3_icc_generate_sgi(uint32_t cpuid, int irq, int irm, uint32_t aff, uint32_t targetlist) "GICv3 CPU i/f 0x%x generating SGI %d IRM %d target affinity 0x%xxx targetlist 0x%x"
+ gicv3_icc_iar0_read(uint32_t cpu, uint64_t val) "GICv3 ICC_IAR0 read cpu 0x%x value 0x%" PRIx64
+ gicv3_icc_iar1_read(uint32_t cpu, uint64_t val) "GICv3 ICC_IAR1 read cpu 0x%x value 0x%" PRIx64
++aurora_nvme_irq_pending(uint64_t id, uint32_t cpu, uint32_t irq, uint64_t pending_ns) "id %"PRIu64" cpu %u irq %u pending_ns %"PRIu64
++aurora_nvme_irq_iar(uint64_t id, uint32_t cpu, uint32_t irq, uint64_t iar_ns, uint64_t done_ns) "id %"PRIu64" cpu %u irq %u iar_ns %"PRIu64" done_ns %"PRIu64
+ gicv3_icc_nmiar1_read(uint32_t cpu, uint64_t val) "GICv3 ICC_NMIAR1 read cpu 0x%x value 0x%" PRIx64
+ gicv3_icc_eoir_write(int grp, uint32_t cpu, uint64_t val) "GICv3 ICC_EOIR%d write cpu 0x%x value 0x%" PRIx64
+ gicv3_icc_hppir0_read(uint32_t cpu, uint64_t val) "GICv3 ICC_HPPIR0 read cpu 0x%x value 0x%" PRIx64
