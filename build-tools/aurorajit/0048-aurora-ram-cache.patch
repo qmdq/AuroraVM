@@ -1,0 +1,512 @@
+diff --git a/block/ram-cache.c b/block/ram-cache.c
+new file mode 100644
+--- /dev/null
++++ b/block/ram-cache.c
+@@ -0,0 +1,494 @@
++/*
++ * Aurora RAM disk cache filter.
++ *
++ * This is deliberately a block-layer filter instead of a second disk image.
++ * It keeps 4 KiB blocks in the Android process address space, coalesces small
++ * writes in memory, and schedules writeback on the backing node's AioContext.
++ * FLUSH and FUA always drain dirty blocks before returning, so the fast path
++ * never changes the guest's persistence contract.
++ */
++
++#include "qemu/osdep.h"
++#include "block/block-io.h"
++#include "block/block_int.h"
++#include "qemu/module.h"
++#include "qemu/coroutine.h"
++#include "qemu/error-report.h"
++#include "qemu/units.h"
++#include "qapi/error.h"
++
++#define RAMCACHE_BLOCK_SIZE 4096
++#define RAMCACHE_BUCKETS 4096
++#define RAMCACHE_DEFAULT_MB 1024
++#define RAMCACHE_MIN_MB 64
++#define RAMCACHE_MAX_MB 4096
++#define RAMCACHE_WRITEBACK_BATCH 256
++
++typedef struct RamCacheEntry RamCacheEntry;
++QTAILQ_HEAD(RamCacheLruHead, RamCacheEntry);
++
++struct RamCacheEntry {
++    uint64_t index;
++    uint64_t generation;
++    uint8_t *data;
++    bool dirty;
++    bool writing;
++    RamCacheEntry *hash_next;
++    QTAILQ_ENTRY(RamCacheEntry) lru;
++};
++
++typedef struct RamCacheState {
++    BlockDriverState *bs;
++    uint64_t max_bytes;
++    uint64_t cached_bytes;
++    uint64_t dirty_bytes;
++    uint64_t hits;
++    uint64_t misses;
++    uint64_t writeback_bytes;
++    uint64_t writeback_errors;
++    uint64_t next_age;
++    RamCacheEntry *buckets[RAMCACHE_BUCKETS];
++    union RamCacheLruHead lru;
++    AioContext *ctx;
++    bool read_cache;
++    bool writeback;
++    bool flush_scheduled;
++    bool flush_running;
++    bool closing;
++} RamCacheState;
++
++static unsigned ramcache_hash(uint64_t index)
++{
++    index ^= index >> 33;
++    index *= UINT64_C(0xff51afd7ed558ccd);
++    index ^= index >> 33;
++    return (unsigned)index & (RAMCACHE_BUCKETS - 1);
++}
++
++static RamCacheEntry *ramcache_lookup(RamCacheState *s, uint64_t index)
++{
++    RamCacheEntry *e;
++    for (e = s->buckets[ramcache_hash(index)]; e; e = e->hash_next) {
++        if (e->index == index) {
++            return e;
++        }
++    }
++    return NULL;
++}
++
++static void ramcache_lru_touch(RamCacheState *s, RamCacheEntry *e)
++{
++    QTAILQ_REMOVE(&s->lru, e, lru);
++    QTAILQ_INSERT_HEAD(&s->lru, e, lru);
++}
++
++static void ramcache_remove(RamCacheState *s, RamCacheEntry *e)
++{
++    unsigned h = ramcache_hash(e->index);
++    RamCacheEntry **p = &s->buckets[h];
++    while (*p && *p != e) {
++        p = &(*p)->hash_next;
++    }
++    if (*p == e) {
++        *p = e->hash_next;
++    }
++    QTAILQ_REMOVE(&s->lru, e, lru);
++    if (e->dirty) {
++        s->dirty_bytes -= RAMCACHE_BLOCK_SIZE;
++    }
++    s->cached_bytes -= RAMCACHE_BLOCK_SIZE;
++    g_free(e->data);
++    g_free(e);
++}
++
++static RamCacheEntry *ramcache_alloc(RamCacheState *s, uint64_t index)
++{
++    RamCacheEntry *e;
++    if (!s->read_cache && !s->writeback) {
++        return NULL;
++    }
++
++    while (s->cached_bytes + RAMCACHE_BLOCK_SIZE > s->max_bytes) {
++        RamCacheEntry *victim = QTAILQ_LAST(&s->lru);
++        if (!victim) {
++            break;
++        }
++        if (victim->dirty || victim->writing) {
++            /* Dirty blocks are pinned until the writer drains them. */
++            bool found = false;
++            QTAILQ_FOREACH_REVERSE(victim, &s->lru, lru) {
++                if (!victim->dirty && !victim->writing) {
++                    found = true;
++                    break;
++                }
++            }
++            if (!found) {
++                return NULL;
++            }
++        }
++        ramcache_remove(s, victim);
++    }
++
++    e = g_new0(RamCacheEntry, 1);
++    e->index = index;
++    e->data = g_malloc0(RAMCACHE_BLOCK_SIZE);
++    e->generation = ++s->next_age;
++    s->cached_bytes += RAMCACHE_BLOCK_SIZE;
++    e->hash_next = s->buckets[ramcache_hash(index)];
++    s->buckets[ramcache_hash(index)] = e;
++    QTAILQ_INSERT_HEAD(&s->lru, e, lru);
++    return e;
++}
++
++static void ramcache_invalidate_range(RamCacheState *s, int64_t offset,
++                                      int64_t bytes)
++{
++    uint64_t first = offset / RAMCACHE_BLOCK_SIZE;
++    uint64_t last = (offset + bytes + RAMCACHE_BLOCK_SIZE - 1) /
++                    RAMCACHE_BLOCK_SIZE;
++    while (first < last) {
++        RamCacheEntry *e = ramcache_lookup(s, first);
++        if (e && !e->writing) {
++            ramcache_remove(s, e);
++        }
++        first++;
++    }
++}
++
++static int ramcache_read_block(BlockDriverState *bs, RamCacheEntry *e)
++{
++    QEMUIOVector qiov;
++    int ret;
++    qemu_iovec_init_buf(&qiov, e->data, RAMCACHE_BLOCK_SIZE);
++    ret = bdrv_co_preadv(bs->file, e->index * RAMCACHE_BLOCK_SIZE,
++                         RAMCACHE_BLOCK_SIZE, &qiov, 0);
++    qemu_iovec_destroy(&qiov);
++    return ret;
++}
++
++static int coroutine_fn GRAPH_RDLOCK
++ramcache_flush_dirty(BlockDriverState *bs, bool all)
++{
++    RamCacheState *s = bs->opaque;
++    RamCacheEntry *e;
++    int count = 0;
++
++    QTAILQ_FOREACH(e, &s->lru, lru) {
++        uint8_t *copy;
++        uint64_t generation;
++        QEMUIOVector qiov;
++        int ret;
++
++        if (!e->dirty || e->writing) {
++            continue;
++        }
++        copy = g_memdup2(e->data, RAMCACHE_BLOCK_SIZE);
++        generation = e->generation;
++        e->writing = true;
++        qemu_iovec_init_buf(&qiov, copy, RAMCACHE_BLOCK_SIZE);
++        ret = bdrv_co_pwritev(bs->file, e->index * RAMCACHE_BLOCK_SIZE,
++                              RAMCACHE_BLOCK_SIZE, &qiov, 0);
++        qemu_iovec_destroy(&qiov);
++        g_free(copy);
++        e->writing = false;
++        if (ret < 0) {
++            s->writeback_errors++;
++            return ret;
++        }
++        s->writeback_bytes += RAMCACHE_BLOCK_SIZE;
++        if (e->dirty && e->generation == generation) {
++            e->dirty = false;
++            s->dirty_bytes -= RAMCACHE_BLOCK_SIZE;
++        }
++        if (!all && ++count >= RAMCACHE_WRITEBACK_BATCH) {
++            break;
++        }
++    }
++    return 0;
++}
++
++static void coroutine_fn ramcache_flush_co(void *opaque)
++{
++    RamCacheState *s = opaque;
++    s->flush_running = true;
++    while (!s->closing && s->dirty_bytes) {
++        if (ramcache_flush_dirty(s->bs, false) < 0) {
++            break;
++        }
++        if (s->dirty_bytes) {
++            qemu_co_sleep_ns(QEMU_CLOCK_REALTIME, 1000000);
++        }
++    }
++    s->flush_running = false;
++    s->flush_scheduled = false;
++}
++
++static void ramcache_schedule_flush(RamCacheState *s)
++{
++    Coroutine *co;
++    if (!s->writeback || s->flush_scheduled || s->closing || !s->dirty_bytes) {
++        return;
++    }
++    s->flush_scheduled = true;
++    co = qemu_coroutine_create(ramcache_flush_co, s);
++    aio_co_schedule(s->ctx, co);
++}
++
++static int GRAPH_UNLOCKED ramcache_open(BlockDriverState *bs, QDict *options,
++                                        int flags, Error **errp)
++{
++    RamCacheState *s = bs->opaque;
++    const char *mode = getenv("AURORA_RAMCACHE_MODE");
++    const char *mb_env = getenv("AURORA_RAMCACHE_MB");
++    int64_t mb = 0;
++    int ret;
++
++    GLOBAL_STATE_CODE();
++
++    ret = bdrv_open_file_child(NULL, options, "file", bs, errp);
++    if (ret < 0) {
++        return ret;
++    }
++    QTAILQ_INIT(&s->lru);
++    s->bs = bs;
++    s->ctx = bdrv_get_aio_context(bs);
++    s->read_cache = true;
++    s->writeback = true;
++
++    if (mode && !strcmp(mode, "off")) {
++        s->read_cache = false;
++        s->writeback = false;
++    } else if (mode && !strcmp(mode, "safe")) {
++        s->writeback = false;
++    }
++    if (mb_env && !strcmp(mb_env, "auto")) {
++        FILE *f = fopen("/proc/meminfo", "r");
++        unsigned long long available_kb = 0;
++        if (f) {
++            char line[128];
++            while (fgets(line, sizeof(line), f)) {
++                if (sscanf(line, "MemAvailable: %llu kB", &available_kb) == 1) {
++                    break;
++                }
++            }
++            fclose(f);
++        }
++        mb = available_kb / 1024 / 8;
++    } else if (mb_env) {
++        mb = g_ascii_strtoll(mb_env, NULL, 10);
++    }
++    if (mb <= 0) {
++        if (mode && !strcmp(mode, "high")) {
++            mb = 2048;
++        } else if (mode && !strcmp(mode, "safe")) {
++            mb = 256;
++        } else {
++            mb = RAMCACHE_DEFAULT_MB;
++        }
++    }
++    mb = MIN(MAX(mb, RAMCACHE_MIN_MB), RAMCACHE_MAX_MB);
++    s->max_bytes = (uint64_t)mb * MiB;
++    bs->supported_read_flags = BDRV_REQ_PREFETCH;
++    bs->supported_write_flags = BDRV_REQ_WRITE_UNCHANGED |
++        (BDRV_REQ_FUA & bs->file->bs->supported_write_flags);
++    bs->supported_zero_flags = BDRV_REQ_WRITE_UNCHANGED |
++        ((BDRV_REQ_FUA | BDRV_REQ_MAY_UNMAP | BDRV_REQ_NO_FALLBACK) &
++         bs->file->bs->supported_zero_flags);
++    return 0;
++}
++
++static int64_t coroutine_fn GRAPH_RDLOCK
++ramcache_co_getlength(BlockDriverState *bs)
++{
++    return bdrv_co_getlength(bs->file->bs);
++}
++
++static int coroutine_fn GRAPH_RDLOCK
++ramcache_co_preadv_part(BlockDriverState *bs, int64_t offset, int64_t bytes,
++                        QEMUIOVector *qiov, size_t qiov_offset,
++                        BdrvRequestFlags flags)
++{
++    RamCacheState *s = bs->opaque;
++    int64_t pos = offset;
++    size_t out = qiov_offset;
++    int64_t remain = bytes;
++
++    if (!s->read_cache) {
++        return bdrv_co_preadv_part(bs->file, offset, bytes, qiov, qiov_offset,
++                                   flags);
++    }
++    while (remain) {
++        uint64_t index = pos / RAMCACHE_BLOCK_SIZE;
++        size_t in_block = pos % RAMCACHE_BLOCK_SIZE;
++        size_t n = MIN((size_t)remain, RAMCACHE_BLOCK_SIZE - in_block);
++        RamCacheEntry *e = ramcache_lookup(s, index);
++        if (!e) {
++            e = ramcache_alloc(s, index);
++            if (!e) {
++                return bdrv_co_preadv_part(bs->file, offset, bytes, qiov,
++                                           qiov_offset, flags);
++            }
++            s->misses++;
++            if (ramcache_read_block(bs, e) < 0) {
++                ramcache_remove(s, e);
++                return -EIO;
++            }
++        } else {
++            s->hits++;
++            ramcache_lru_touch(s, e);
++        }
++        qemu_iovec_from_buf(qiov, out, e->data + in_block, n);
++        pos += n;
++        out += n;
++        remain -= n;
++    }
++    return 0;
++}
++
++static int coroutine_fn GRAPH_RDLOCK
++ramcache_co_pwritev_part(BlockDriverState *bs, int64_t offset, int64_t bytes,
++                         QEMUIOVector *qiov, size_t qiov_offset,
++                         BdrvRequestFlags flags)
++{
++    RamCacheState *s = bs->opaque;
++    int64_t pos = offset;
++    size_t in = qiov_offset;
++    int64_t remain = bytes;
++    bool fua = flags & BDRV_REQ_FUA;
++
++    if (!s->read_cache && !s->writeback) {
++        return bdrv_co_pwritev_part(bs->file, offset, bytes, qiov, qiov_offset,
++                                    flags);
++    }
++    while (remain) {
++        uint64_t index = pos / RAMCACHE_BLOCK_SIZE;
++        size_t in_block = pos % RAMCACHE_BLOCK_SIZE;
++        size_t n = MIN((size_t)remain, RAMCACHE_BLOCK_SIZE - in_block);
++        RamCacheEntry *e = ramcache_lookup(s, index);
++        if (!e) {
++            e = ramcache_alloc(s, index);
++            if (!e) {
++                ramcache_invalidate_range(s, pos, n);
++                if (bdrv_co_pwritev_part(bs->file, pos, n, qiov, in, flags) < 0) {
++                    return -EIO;
++                }
++                pos += n;
++                in += n;
++                remain -= n;
++                continue;
++            }
++            if (in_block || n != RAMCACHE_BLOCK_SIZE) {
++                if (ramcache_read_block(bs, e) < 0) {
++                    ramcache_remove(s, e);
++                    return -EIO;
++                }
++            }
++        } else {
++            ramcache_lru_touch(s, e);
++        }
++        qemu_iovec_to_buf(qiov, in, e->data + in_block, n);
++        if (!s->writeback) {
++            int ret = bdrv_co_pwritev_part(bs->file, pos, n, qiov, in, flags);
++            if (ret < 0) {
++                return ret;
++            }
++            /* Safe mode is write-through.  Keep the freshly written block in
++             * the read cache, but never retain it as dirty RAM state. */
++            e->dirty = false;
++        } else {
++            if (!e->dirty) {
++                e->dirty = true;
++                s->dirty_bytes += RAMCACHE_BLOCK_SIZE;
++            }
++        }
++        e->generation++;
++        pos += n;
++        in += n;
++        remain -= n;
++    }
++    ramcache_schedule_flush(s);
++    if (fua) {
++        return bdrv_co_flush(bs);
++    }
++    return 0;
++}
++
++static int coroutine_fn GRAPH_RDLOCK
++ramcache_co_flush(BlockDriverState *bs)
++{
++    RamCacheState *s = bs->opaque;
++    int ret;
++    while (s->flush_running) {
++        qemu_co_sleep_ns(QEMU_CLOCK_REALTIME, 1000000);
++    }
++    s->flush_scheduled = true;
++    s->flush_running = true;
++    ret = ramcache_flush_dirty(bs, true);
++    s->flush_running = false;
++    s->flush_scheduled = false;
++    if (ret < 0) {
++        return ret;
++    }
++    return bdrv_co_flush(bs->file->bs);
++}
++
++static int coroutine_fn GRAPH_RDLOCK
++ramcache_co_pwrite_zeroes(BlockDriverState *bs, int64_t offset, int64_t bytes,
++                          BdrvRequestFlags flags)
++{
++    RamCacheState *s = bs->opaque;
++    int ret = ramcache_co_flush(bs);
++    if (ret < 0) {
++        return ret;
++    }
++    ramcache_invalidate_range(s, offset, bytes);
++    return bdrv_co_pwrite_zeroes(bs->file, offset, bytes, flags);
++}
++
++static int coroutine_fn GRAPH_RDLOCK
++ramcache_co_pdiscard(BlockDriverState *bs, int64_t offset, int64_t bytes)
++{
++    RamCacheState *s = bs->opaque;
++    int ret = ramcache_co_flush(bs);
++    if (ret < 0) {
++        return ret;
++    }
++    ramcache_invalidate_range(s, offset, bytes);
++    return bdrv_co_pdiscard(bs->file, offset, bytes);
++}
++
++static void GRAPH_UNLOCKED ramcache_close(BlockDriverState *bs)
++{
++    RamCacheState *s = bs->opaque;
++    RamCacheEntry *e, *next;
++    s->closing = true;
++    if (s->dirty_bytes) {
++        error_report("ramcache: closing with %" PRIu64 " dirty bytes; "
++                     "the block layer did not issue FLUSH", s->dirty_bytes);
++    }
++    QTAILQ_FOREACH_SAFE(e, &s->lru, lru, next) {
++        ramcache_remove(s, e);
++    }
++}
++
++static BlockDriver bdrv_ramcache = {
++    .format_name = "ramcache",
++    .instance_size = sizeof(RamCacheState),
++    .bdrv_open = ramcache_open,
++    .bdrv_close = ramcache_close,
++    .bdrv_child_perm = bdrv_default_perms,
++    .bdrv_co_getlength = ramcache_co_getlength,
++    .bdrv_co_preadv_part = ramcache_co_preadv_part,
++    .bdrv_co_pwritev_part = ramcache_co_pwritev_part,
++    .bdrv_co_flush_to_disk = ramcache_co_flush,
++    .bdrv_co_pwrite_zeroes = ramcache_co_pwrite_zeroes,
++    .bdrv_co_pdiscard = ramcache_co_pdiscard,
++    .is_filter = true,
++};
++
++static void bdrv_ramcache_init(void)
++{
++    bdrv_register(&bdrv_ramcache);
++}
++
++block_init(bdrv_ramcache_init);
+
+diff --git a/block/meson.build b/block/meson.build
+index bc419ae..5490647 100644
+--- a/block/meson.build
++++ b/block/meson.build
+@@ -33,6 +33,7 @@ block_ss.add(files(
+   'qcow2-threads.c',
+   'quorum.c',
+   'raw-format.c',
++  'ram-cache.c',
+   'reqlist.c',
+   'snapshot.c',
+   'snapshot-access.c',
