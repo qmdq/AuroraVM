@@ -197,7 +197,11 @@ fun X11Screen(
     var renderer by remember { mutableStateOf<X11SurfaceRenderer?>(null) }
     DisposableEffect(Unit) {
         viewModel.onFrame = { renderer?.requestFrame() }
-        onDispose { viewModel.onFrame = null }
+        viewModel.onInteraction = { renderer?.notifyInteraction() }
+        onDispose {
+            viewModel.onFrame = null
+            viewModel.onInteraction = null
+        }
     }
 
     val activity = LocalActivity.current
@@ -692,7 +696,9 @@ fun X11Screen(
                                 frameBufferSize = { viewModel.framebuffer.size },
                                 withFrame = { block -> viewModel.withFrame(block) },
                                 debugRfbStats = { viewModel.debugSnapshotAndReset() },
-                                presentHw = { viewModel.debugPresentHw },
+                                presentHw = { viewModel.preferHwPresent },
+                                withAhbFrame = { w, h, full -> viewModel.takeAhbFrame(w, h, full) },
+                                latencyStats = { viewModel.latencyStats },
                             )
                             renderer = r
                             holder.addCallback(object : SurfaceHolder.Callback {

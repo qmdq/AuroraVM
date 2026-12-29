@@ -1,0 +1,26 @@
+--- a/accel/henge/engine/core/machine.h
++++ b/accel/henge/engine/core/machine.h
+@@ -280,3 +280,4 @@
+     HvRam *walk_ram;
++    int wake_edge;
+     HvMmio mmio[HV_MAX_MMIO];
+     int nmmio;
+--- a/accel/henge/engine/core/machine.c
++++ b/accel/henge/engine/core/machine.c
+@@ -55,3 +55,5 @@
+ static int init_rest(HvMachine *m) {
++    const char *edge = getenv("HV_WAKE_EDGE");
++    m->wake_edge = edge && !strcmp(edge, "1");
+     const char *regmap = getenv("HV_AURORA_REGMAP");
+     m->register_residency = regmap && !strcmp(regmap, "1");
+@@ -310,6 +312,8 @@
+     HvPerCpu *p = cpu->pc_state;
+     pthread_mutex_lock(&p->wake_mu);
++    /* One waiter per vCPU. Keep the store for the LDAXR/WFE monitor. */
++    int signal = !cpu->m->wake_edge || !p->wake_pending;
+     p->wake_pending = 1;
+-    pthread_cond_signal(&p->wake_cv);
++    if (signal) pthread_cond_signal(&p->wake_cv);
+     pthread_mutex_unlock(&p->wake_mu);
+ }
+

@@ -5,14 +5,21 @@
 package com.pxkf.qodroid.x11
 
 import android.content.Context
+import android.graphics.HardwareRenderer
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Paint
+import android.graphics.RenderNode
 import android.graphics.Rect
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.util.Log
 import android.view.Choreographer
+import android.view.Surface
 import android.view.SurfaceHolder
 import com.pxkf.qodroid.BuildConfig
 import java.util.concurrent.atomic.AtomicBoolean
@@ -44,7 +51,7 @@ data class RfbDebugSnapshot(
  * ViewModel, and feeds geometry / frame-ready notifications in through the
  * plain function references below.
  */
-class X11SurfaceRenderer(
+class X11SurfaceRenderer internal constructor(
     context: Context,
     private val holder: SurfaceHolder,
     // Non-draining peek at the current framebuffer array's length. Checked
@@ -63,6 +70,10 @@ class X11SurfaceRenderer(
     // this session. Always false (sw) in release builds, which never read
     // that file. Consulted once per Surface, at its first present.
     private val presentHw: () -> Boolean,
+    // Optional AHardwareBuffer scanout. Non-null when a MEMFD frame has been
+    // copied directly into GPU-sampled buffers (no Bitmap pixel conversion).
+    private val withAhbFrame: ((fbW: Int, fbH: Int, fullRedraw: Boolean) -> AhbFrameStore.AhbPresent?)? = null,
+    private val latencyStats: () -> DesktopLatencyStats? = { null },
 ) {
     private val thread = HandlerThread("X11Render").apply { start() }
     private val handler = Handler(thread.looper)
@@ -78,11 +89,34 @@ class X11SurfaceRenderer(
      *  the same cores. Set from the X11 settings. */
     @Volatile var fpsLimit: Int = 30
     @Volatile var lowPowerMode: Boolean = false
+    // Interaction raises the cap for a short window. Updates that keep arriving
+    // after user input stops are paced down, so clock/menu redraws and static
+    // desktop churn do not keep stealing QEMU vCPU cores.
+    @Volatile private var interactionUntilNanos = 0L
     @Volatile private var surfaceActive = false
-    // Render-thread-confined; read by requestFrame (other threads) so volatile.
-    @Volatile private var lastFrameNanos = 0L
+    // Render-thread-confined presentation scheduling state.
+    private var lastFrameNanos = 0L
+    private var waitingForFrameDelay = false
+    @Volatile private var requestedAt = 0L
+    private val postToVsync = Runnable {
+        waitingForFrameDelay = false
+        val c = choreographer
+        if (released || c == null) {
+            val queuedAt = requestedAt
+            framePending.set(false)
+            if (!released) doFrame(queuedAt)
+        } else {
+            c.postFrameCallback {
+                val queuedAt = requestedAt
+                framePending.set(false)
+                if (!released) doFrame(queuedAt)
+            }
+        }
+    }
 
     // Render-thread-confined state below; only ever touched on `handler`'s looper.
+    private var vulkanHandle = 0L
+    @Volatile private var vulkanFailed = false
     private var bitmap: Bitmap? = null
     private var fbW = 0
     private var fbH = 0
@@ -109,8 +143,28 @@ class X11SurfaceRenderer(
     // (SKIP) and the next Surface picks SW.
     private var surfaceMode: PresentMode? = null
     private var hwUnusable = false
+    private val ahbPaint = Paint().apply {
+        // QEMU x8r8g8b8 memory is B,G,R,X; AHardwareBuffer samples it as R,G,B,A.
+        colorFilter = ColorMatrixColorFilter(
+            ColorMatrix(
+                floatArrayOf(
+                    0f, 0f, 1f, 0f, 0f,
+                    0f, 1f, 0f, 0f, 0f,
+                    1f, 0f, 0f, 0f, 0f,
+                    0f, 0f, 0f, 0f, 255f,
+                ),
+            ),
+        )
+    }
 
-    private enum class PresentMode { HW, SW, SKIP }
+    private enum class PresentMode { HW_RENDER, HW, SW, SKIP }
+
+    // A persistent RenderNode display list submitted through Android's public
+    // HardwareRenderer. On API 29+ this reaches the same RenderThread/GPU
+    // pipeline used by the system UI (GLES or Vulkan, depending on the device)
+    // without locking a Canvas or copying into a software surface.
+    private var hardwareRenderer: HardwareRenderer? = null
+    private var contentNode: RenderNode? = null
 
     init {
         handler.post { choreographer = Choreographer.getInstance() }
@@ -120,27 +174,29 @@ class X11SurfaceRenderer(
      *  Coalesces bursts: a callback already pending absorbs this request. */
     fun requestFrame() {
         if (released || !framePending.compareAndSet(false, true)) return
-        // Throttle to fpsLimit: the VNC/guest produces updates and every frame
-        // costs a ZRLE decode + Bitmap copy + lock/draw/post, all stealing CPU
-        // from QEMU TCG. A lower cap trades a little smoothness for less heat.
-        val intervalNs = 1_000_000_000L / fpsLimit.coerceIn(1, 120)
-        val waitNs = lastFrameNanos + intervalNs - System.nanoTime()
-        val delayMs = if (waitNs > 0) waitNs / 1_000_000L else 0L
-        handler.postDelayed({
-            val c = choreographer
-            if (released) { framePending.set(false); return@postDelayed }
-            if (c == null) {
-                // First call can race Choreographer.getInstance() in init;
-                // draw directly rather than dropping the frame.
-                framePending.set(false)
-                doFrame()
-                return@postDelayed
-            }
-            c.postFrameCallback {
-                framePending.set(false)
-                if (!released) doFrame()
-            }
-        }, delayMs)
+        requestedAt = if (latencyStats() != null) System.nanoTime() else 0L
+        handler.post { scheduleFrame() }
+    }
+
+    private fun frameIntervalNanos(now: Long): Long {
+        val idleCap = if (lowPowerMode) 5 else 8
+        val effectiveFps = if (now < interactionUntilNanos) fpsLimit else minOf(fpsLimit, idleCap)
+        return 1_000_000_000L / effectiveFps.coerceIn(1, 120)
+    }
+
+    private fun scheduleFrame() {
+        if (released) {
+            framePending.set(false)
+            return
+        }
+        val now = System.nanoTime()
+        val waitMs = (lastFrameNanos + frameIntervalNanos(now) - now).coerceAtLeast(0) / 1_000_000L
+        waitingForFrameDelay = waitMs > 0
+        if (waitingForFrameDelay) {
+            handler.postDelayed(postToVsync, waitMs)
+        } else {
+            postToVsync.run()
+        }
     }
 
     /** New view/framebuffer geometry: recreates the Bitmap when the framebuffer
@@ -172,12 +228,33 @@ class X11SurfaceRenderer(
         requestFrame()
     }
 
+    /** Use the configured interactive frame rate for 750 ms after pointer or key input. */
+    fun notifyInteraction() {
+        val now = System.nanoTime()
+        val wasIdle = now >= interactionUntilNanos
+        interactionUntilNanos = now + INTERACTION_WINDOW_NANOS
+        if (wasIdle && framePending.get()) {
+            handler.post {
+                // A desktop update may already be waiting for the idle interval.
+                // Recompute its deadline once. An armed vsync callback is kept.
+                if (waitingForFrameDelay) {
+                    handler.removeCallbacks(postToVsync)
+                    scheduleFrame()
+                }
+            }
+        }
+    }
+
     /** New Surface instance: re-pick the present mode at its first present
      *  and force a full redraw (buffer contents are undefined). */
     fun onSurfaceCreated() {
         if (released) return
         surfaceActive = true
-        handler.post { surfaceMode = null; forceFullRedraw = true }
+        handler.post {
+            surfaceMode = null
+            releaseHardwareRenderer()
+            forceFullRedraw = true
+        }
         requestFrame()
     }
 
@@ -190,7 +267,14 @@ class X11SurfaceRenderer(
 
     fun onSurfaceDestroyed() {
         surfaceActive = false
-        handler.post { performanceHints?.close() }
+        handler.post {
+            if (vulkanHandle != 0L) {
+                VulkanPresent.nativeDestroy(vulkanHandle)
+                vulkanHandle = 0L
+            }
+            releaseHardwareRenderer()
+            performanceHints?.close()
+        }
     }
 
     /** Stops the render thread. Does not recycle the Bitmap; a frame may still
@@ -202,16 +286,43 @@ class X11SurfaceRenderer(
         surfaceActive = false
         handler.removeCallbacksAndMessages(null)
         // Session methods are render-thread confined, including shutdown.
-        handler.post { performanceHints?.close(); performanceHints = null }
+        handler.post {
+            if (vulkanHandle != 0L) {
+                VulkanPresent.nativeDestroy(vulkanHandle)
+                vulkanHandle = 0L
+            }
+            releaseHardwareRenderer()
+            performanceHints?.close()
+            performanceHints = null
+        }
         thread.quitSafely()
     }
 
-    private fun doFrame() {
+    private fun doFrame(queuedAt: Long) {
         if (!surfaceActive || released) return
-        val bmp = bitmap ?: return
         val hints = performanceHints ?: RenderPerformanceHints.create(appContext).also { performanceHints = it }
-        val target = 1_000_000_000L / fpsLimit.coerceIn(1, 120)
+        val started = System.nanoTime()
+        val target = frameIntervalNanos(started)
         val frameStart = hints.begin(target, lowPowerMode)
+        val fullRedraw = forceFullRedraw
+
+        // MEMFD fast path: raw BGRX rows are already resident in GPU-sampled
+        // AHardwareBuffers. Wrapping/drawing them skips Bitmap.setPixels and the
+        // ordinary texture upload; ColorFilter swaps B/R on the GPU.
+        val ahb = withAhbFrame?.invoke(fbW, fbH, fullRedraw)
+        if (ahb != null) {
+            forceFullRedraw = false
+            val presented = presentAhb(ahb)
+            ahb.buffer.close()
+            lastFrameNanos = System.nanoTime()
+            if (presented) {
+                hints.end(frameStart)
+                recordFrame(queuedAt, started)
+            }
+            return
+        }
+
+        val bmp = bitmap ?: return
         val bw = bmp.width
         val bh = bmp.height
         var dirty: Rect? = null
@@ -239,26 +350,174 @@ class X11SurfaceRenderer(
                 if (BuildConfig.DEBUG) debugPixNanos += System.nanoTime() - debugT0
             }
         }
-        val fullRedraw = forceFullRedraw
         if (dirty == null && !fullRedraw) return
         forceFullRedraw = false
         val presented = present(bmp, dirty, fullRedraw)
         lastFrameNanos = System.nanoTime()
-        if (presented) hints.end(frameStart)
+        if (presented) {
+            hints.end(frameStart)
+            recordFrame(queuedAt, started)
+        }
+    }
+
+    private fun recordFrame(queuedAt: Long, started: Long) {
+        val stats = latencyStats() ?: return
+        if (queuedAt != 0L) stats.record(DesktopLatencyStats.Phase.RENDER_QUEUE, started - queuedAt)
+        stats.record(DesktopLatencyStats.Phase.FRAME_SUBMIT, System.nanoTime() - started)
     }
 
     private fun present(bmp: Bitmap, bitmapDirty: Rect?, fullRedraw: Boolean): Boolean {
         val g = geom
         val letterbox = Rect(g.bufDstX, g.bufDstY, g.bufDstX + g.bufDstW, g.bufDstY + g.bufDstH)
         val mode = surfaceMode ?: (
-            if (presentHw() && !hwUnusable && bmp.byteCount < HW_MAX_BITMAP_BYTES) PresentMode.HW else PresentMode.SW
+            if (presentHw() && !hwUnusable) {
+                if (Build.VERSION.SDK_INT >= 29) PresentMode.HW_RENDER else PresentMode.HW
+            } else {
+                PresentMode.SW
+            }
         ).also { surfaceMode = it }
         return when (mode) {
+            PresentMode.HW_RENDER -> presentHardwareRenderer(bmp, letterbox)
             PresentMode.HW -> presentHardware(bmp, letterbox)
             PresentMode.SW -> presentSoftware(bmp, letterbox, bitmapDirty, fullRedraw)
             // hw drawing threw on this Surface: nothing more can be posted to
             // it; keep the bitmap and redraw it all on the next Surface.
             PresentMode.SKIP -> { forceFullRedraw = true; false }
+        }
+    }
+
+    private fun presentAhb(present: AhbFrameStore.AhbPresent): Boolean {
+        val debugT0 = if (BuildConfig.DEBUG) System.nanoTime() else 0L
+        val g = geom
+        val letterbox = Rect(g.bufDstX, g.bufDstY, g.bufDstX + g.bufDstW, g.bufDstY + g.bufDstH)
+        if (vulkanHandle == 0L && !vulkanFailed) {
+            vulkanHandle = try {
+                VulkanPresent.nativeCreate(holder.surface)
+            } catch (e: Throwable) {
+                Log.w("X11Stats", "Vulkan present init failed", e)
+                0L
+            }
+            vulkanFailed = vulkanHandle == 0L
+            if (vulkanFailed) {
+                // Deliberately do not fall back to a CPU/Bitmap path when the
+                // Direct GPU present switch is enabled.
+                Log.e("X11Stats", "Direct GPU present unavailable; leaving screen black")
+            }
+        }
+        if (vulkanHandle == 0L) return false
+        val result = VulkanPresent.nativePresent(
+            vulkanHandle,
+            present.buffer,
+            letterbox.left.toFloat(),
+            letterbox.top.toFloat(),
+            letterbox.width().toFloat(),
+            letterbox.height().toFloat(),
+        )
+        if (BuildConfig.DEBUG) {
+            debugPresents++
+            debugDrawNanos += System.nanoTime() - debugT0
+            maybeLogDebugStats("vulkan")
+        }
+        return result
+    }
+
+    /** API 29+ threaded GPU present. The bitmap draw is recorded into a
+     *  RenderNode and submitted asynchronously to SurfaceFlinger. A dropped
+     *  frame is still success: Android will produce it on the next vsync. */
+    private fun presentHardwareRenderer(bmp: Bitmap, letterbox: Rect): Boolean {
+        if (Build.VERSION.SDK_INT < 29) return false
+        val debugT0 = if (BuildConfig.DEBUG) System.nanoTime() else 0L
+        val renderer = try {
+            ensureHardwareRenderer()
+        } catch (e: RuntimeException) {
+            Log.w("X11Stats", "HardwareRenderer init failed", e)
+            null
+        }
+        val node = contentNode
+        if (renderer == null || node == null || !holder.surface.isValid) {
+            markHardwareUnavailable()
+            return false
+        }
+        val canvas = try {
+            node.beginRecording(geom.bufW, geom.bufH)
+        } catch (e: RuntimeException) {
+            Log.w("X11Stats", "RenderNode recording failed", e)
+            markHardwareUnavailable()
+            return false
+        }
+        try {
+            canvas.drawColor(Color.BLACK)
+            canvas.drawBitmap(bmp, null, letterbox, null)
+        } finally {
+            node.endRecording()
+        }
+        val result = try {
+            renderer.createRenderRequest()
+                .setVsyncTime(System.nanoTime())
+                .syncAndDraw()
+        } catch (e: RuntimeException) {
+            Log.w("X11Stats", "HardwareRenderer submit failed", e)
+            markHardwareUnavailable()
+            return false
+        }
+        if (result and HardwareRenderer.SYNC_LOST_SURFACE_REWARD_IF_FOUND != 0) {
+            markHardwareUnavailable()
+            return false
+        }
+        if (result and HardwareRenderer.SYNC_CONTEXT_IS_STOPPED != 0) {
+            // Content was synced but no buffer was submitted. Try again once
+            // SurfaceView supplies a live surface; do not disable the path.
+            forceFullRedraw = true
+            return false
+        }
+        if (BuildConfig.DEBUG) {
+            debugPresents++
+            debugDrawNanos += System.nanoTime() - debugT0
+            maybeLogDebugStats("hwr")
+        }
+        return true
+    }
+
+    private fun ensureHardwareRenderer(): HardwareRenderer {
+        hardwareRenderer?.let { return it }
+        val node = RenderNode("AuroraVM display").apply { setClipToBounds(false) }
+        val renderer = HardwareRenderer().apply {
+            setName("AuroraVM memfd")
+            setContentRoot(node)
+            setSurface(holder.surface)
+        }
+        contentNode = node
+        hardwareRenderer = renderer
+        if (BuildConfig.DEBUG) {
+            val glEs = (appContext.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager)
+                ?.deviceConfigurationInfo?.glEsVersion
+            Log.i("X11Stats", "gpu-present renderer=HardwareRenderer api=${Build.VERSION.SDK_INT} glEs=$glEs")
+        }
+        return renderer
+    }
+
+    private fun markHardwareUnavailable() {
+        // A Surface whose producer was already attached to HardwareRenderer
+        // cannot be mixed with SurfaceHolder's hardware canvas. Keep drawing
+        // on the next Surface, which recreates both the producer and renderer.
+        hardwareRenderer = null
+        contentNode = null
+        hwUnusable = true
+        surfaceMode = PresentMode.SKIP
+        forceFullRedraw = true
+    }
+
+    private fun releaseHardwareRenderer() {
+        val renderer = hardwareRenderer
+        hardwareRenderer = null
+        contentNode = null
+        if (renderer != null) {
+            try {
+                renderer.setSurface(null as Surface?)
+                renderer.destroy()
+            } catch (e: RuntimeException) {
+                Log.w("X11Stats", "HardwareRenderer release failed", e)
+            }
         }
     }
 
@@ -297,7 +556,7 @@ class X11SurfaceRenderer(
         if (BuildConfig.DEBUG) {
             debugPresents++
             debugDrawNanos += System.nanoTime() - debugT0
-            maybeLogDebugStats(usedHw = true)
+            maybeLogDebugStats("hw")
         }
         return true
     }
@@ -352,7 +611,7 @@ class X11SurfaceRenderer(
         if (BuildConfig.DEBUG) {
             debugPresents++
             debugDrawNanos += System.nanoTime() - debugT0
-            maybeLogDebugStats(usedHw = false)
+            maybeLogDebugStats("sw")
         }
         return true
     }
@@ -362,7 +621,7 @@ class X11SurfaceRenderer(
      *  RFB-side bytes/updates/copy-time. Called only from [presentHardware] /
      *  [presentSoftware], themselves gated on BuildConfig.DEBUG, so this never
      *  runs in a release build. */
-    private fun maybeLogDebugStats(usedHw: Boolean) {
+    private fun maybeLogDebugStats(presentName: String) {
         val now = System.nanoTime()
         if (now - debugLastLogNanos < 1_000_000_000L) return
         debugLastLogNanos = now
@@ -378,7 +637,7 @@ class X11SurfaceRenderer(
             "updates=%d bytesKB=%d copyMs=%.1f rxMs=%.1f presents=%d pixMs=%.1f drawMs=%.1f fb=%dx%d enc=%s present=%s".format(
                 snap.updates, snap.bytes / 1024, snap.copyNanos / 1_000_000.0, snap.rxNanos / 1_000_000.0,
                 presents, pixNanos / 1_000_000.0, drawNanos / 1_000_000.0, fbW, fbH, snap.encoding,
-                if (usedHw) "hw" else "sw",
+                presentName,
             ),
         )
     }
@@ -387,5 +646,6 @@ class X11SurfaceRenderer(
         // Hardware canvases reject bitmaps above RecordingCanvas.MAX_BITMAP_SIZE
         // (about 100 MB floor); stay safely below it when picking HW.
         const val HW_MAX_BITMAP_BYTES = 90 * 1024 * 1024
+        const val INTERACTION_WINDOW_NANOS = 750_000_000L
     }
 }

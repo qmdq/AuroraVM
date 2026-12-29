@@ -214,6 +214,27 @@ cp -a "$recipe/." "$build/"
 ln -s "$QEMU" "$build/qemu"
 export CC_SHIM="$CC" AR_SHIM="$AR" SYSROOT_SHIM="$NDK_TOOLCHAIN/sysroot"
 bash "$build/apply.sh"
+gpu_config=()
+gpu_ldflags=
+gpu_version=
+if [[ -n "${AURORA_VENUS_PREFIX:-}" ]]; then
+    venus_prefix="$(realpath -- "$AURORA_VENUS_PREFIX")"
+    export PKG_CONFIG_LIBDIR="$PKG_CONFIG_LIBDIR:$venus_prefix/lib/pkgconfig"
+    pkg-config --exists rutabaga_gfx_ffi
+    patch --batch --fuzz=0 -d "$build/work/src" -p1 < "$ROOT/build-tools/aurorajit/experimental-rutabaga-venus.patch"
+    gpu_config+=(--enable-rutabaga-gfx)
+    gpu_ldflags="-Wl,-rpath-link,$venus_prefix/lib"
+    gpu_version=-venus-lab
+    if [[ "${AURORA_NEPTUNE_PROBE:-0}" == 1 ]]; then
+        patch --batch --fuzz=0 -d "$build/work/src" -p1 < "$ROOT/build-tools/aurorajit/experimental-rutabaga-neptune.patch"
+        patch --batch --fuzz=0 -d "$build/work/src" -p1 < "$ROOT/build-tools/aurorajit/experimental-rutabaga-neptune-scanout.patch"
+        patch --batch --fuzz=0 -d "$build/work/src" -p1 < "$ROOT/build-tools/aurorajit/experimental-neptune-ram-slots.patch"
+        if [[ "${AURORA_NEPTUNE_FENCE_PROBE:-0}" == 1 ]]; then
+            patch --batch --fuzz=0 -d "$build/work/src" -p1 < "$ROOT/build-tools/aurorajit/experimental-rutabaga-neptune-fence.patch"
+        fi
+        gpu_version=-neptune-lab
+    fi
+fi
 "$CC" -c "$build/work/src/util/qemu_jmp.S" -o "$build/qemu_jmp.o"
 "$AR" rcs "$PREFIX/lib/libqemujmp.a" "$build/qemu_jmp.o"
 # Configure against the actual patched QEMU source. API 30 is sufficient for
@@ -225,16 +246,16 @@ export PKG_CONFIG=/usr/bin/pkg-config
 export HOST_CC=/usr/bin/cc
 "$build/work/src/configure" \
     --target-list=aarch64-softmmu --cross-prefix="$LLVM/llvm-" --cc="$CC" --cxx="$CXX" \
-    --with-pkgversion="henge-11.1.3-$(cat "$build"/patches/*.patch | sha256sum | cut -c1-10)" \
-    --extra-cflags="-I$PREFIX/include" \
-    --extra-ldflags="-L$PREFIX/lib -Wl,-z,max-page-size=16384 -Wl,--whole-archive $PREFIX/lib/libucontext.a $PREFIX/lib/libqemujmp.a -Wl,--no-whole-archive" \
+    --with-pkgversion="henge-11.1.3-$(cat "$build"/patches/*.patch | sha256sum | cut -c1-10)$gpu_version" \
+    --extra-cflags="-O3 -fno-semantic-interposition -I$PREFIX/include" \
+    --extra-ldflags="-L$PREFIX/lib -Wl,-z,max-page-size=16384 -Wl,--whole-archive $PREFIX/lib/libucontext.a $PREFIX/lib/libqemujmp.a -Wl,--no-whole-archive $gpu_ldflags" \
     --enable-henge --enable-slirp --enable-vnc --enable-pixman --enable-fdt=internal \
     --enable-virtfs --enable-attr --enable-tpm --enable-pie --with-coroutine=ucontext \
     --disable-kvm --disable-gtk --disable-sdl --disable-dbus-display --disable-gio --disable-libudev --disable-werror --disable-zstd \
     --disable-alsa --disable-pa --disable-docs --disable-guest-agent --disable-modules \
     --disable-capstone --disable-malloc-trim --disable-keyring --disable-l2tpv3 \
     --disable-plugins --disable-replication --disable-vhost-crypto --disable-vhost-kernel \
-    --disable-vhost-vdpa --disable-vhost-user -Ddefault_library=static
+    --disable-vhost-vdpa --disable-vhost-user -Ddefault_library=static "${gpu_config[@]}"
 for feature in CONFIG_TCG CONFIG_VNC CONFIG_PIXMAN CONFIG_VIRTFS CONFIG_ATTR CONFIG_SLIRP; do
     grep -Eq "^#define $feature([[:space:]]|$)" config-host.h config-target.h aarch64-softmmu-config-target.h 2>/dev/null || {
         echo "Required QEMU feature not detected: $feature"; exit 4;
@@ -248,6 +269,10 @@ binary="$recipe/native-build/q-henge"
 "$LLVM/llvm-readelf" -d "$binary" | grep NEEDED
 if [[ "$variant" == henge-android ]]; then
     echo "Stock Henge control (kept outside the APK): $binary"
+    exit 0
+fi
+if [[ "${AURORA_BUILD_ONLY:-0}" == 1 || -n "$gpu_version" ]]; then
+    printf '\nStandalone ARM QEMU: %s\nBuild log: %s\n' "$binary" "$CACHE/build.log"
     exit 0
 fi
 install_args=()

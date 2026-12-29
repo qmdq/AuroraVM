@@ -25,6 +25,14 @@ import org.junit.Test
 class EngineOwnedArgsTest {
 
     @Test
+    fun storedSmpCannotOverrideEngineCpuLimit() {
+        assertEquals(
+            "-device virtio-rng-pci",
+            EngineOwnedArgs.drop("-smp cpus=8,maxcpus=8 -device virtio-rng-pci -smp=8"),
+        )
+    }
+
+    @Test
     fun `strips cpu and accel from the shipped ARM default`() {
         val out = EngineOwnedArgs.drop(SettingsRepository.DEFAULT_QEMU_EXTRA_ARGS)
         assertTrue("no -cpu may survive: $out", !out.contains("-cpu"))

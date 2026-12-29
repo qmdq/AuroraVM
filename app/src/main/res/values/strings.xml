@@ -4,6 +4,7 @@
   Copyright (C) 2024-2026 Qodroid contributors
 -->
 <resources>
+    <string name="qemu_gpu_neptune_lab">Neptune GPU (experimental, loopback VNC)</string>
     <string name="app_name">AuroraVM</string>
 
     <!-- VM Status -->
@@ -134,7 +135,7 @@
     <string name="vm_config_description">Defaults tuned for performance and battery. Change anytime in Settings.</string>
     <string name="resources">Resources</string>
     <string name="cpu_cores">CPU cores</string>
-    <string name="cpu_cores_hint">4 cores recommended: it runs cooler. 8 cores scores higher, but runs hot and throttles, so it feels less smooth than 4.</string>
+    <string name="cpu_cores_current_max">vCPUs · %1$d / %2$d max</string>
     <string name="storage_grow_hint">Storage can be increased later but never shrunk. A larger size takes effect on the next VM start.</string>
     <string name="ram_label">RAM</string>
     <string name="network_label">Network</string>
@@ -615,6 +616,7 @@
     <string name="display">Display</string>
     <string name="show_extra_keys">Show extra keys</string>
     <string name="show_mouse_buttons">Show mouse buttons</string>
+    <string name="x11_ahb_present">GPU AHB present</string>
     <string name="x11_mouse_buttons">Mouse buttons</string>
     <string name="x11_display_page">Resolution &amp; scaling</string>
     <string name="x11_render_scale_match_only">Render scale only applies in Match-viewport mode.</string>
@@ -949,6 +951,8 @@
     <string name="qemu_cpu_oryon_label">qcom-oryon (Snapdragon 8 Elite)</string>
     <string name="qemu_cpu_oryon_hint">Custom model: the guest reports Snapdragon 8 Elite (Oryon). It runs on the ARMv8.0 (a57) base, so its speed is the same as cortex-a57 — this changes the name the guest sees, not performance.</string>
 <string name="qemu_display_device">Display device</string>
+    <string name="qemu_ahb_present">GPU AHB present (Direct)</string>
+    <string name="qemu_ahb_present_hint">Uses Android GPU for MEMFD scanout. It works with ramfb and virtio-gpu; 3D commands are not forwarded.</string>
     <string name="qemu_gpu_auto_ramfb">auto (ramfb)</string>
     <string name="qemu_gpu_auto_virtio">auto (virtio-gpu)</string>
     <string name="alpine_backup_title">Built-in Alpine backup</string>
@@ -1006,9 +1010,19 @@
     <string name="qemu_iso_auto">Auto by mode</string>
     <string name="qemu_disk_cache">Cache mode</string>
     <string name="qemu_disk_aio">AIO mode</string>
+    <string name="qemu_ram_cache_mode">RAM disk cache</string>
+    <string name="qemu_ram_cache_size">RAM cache size</string>
+    <string name="qemu_ram_cache_auto">Auto</string>
+    <string name="qemu_ram_cache_off">Off</string>
+    <string name="qemu_ram_cache_safe">Safe (write-through)</string>
+    <string name="qemu_ram_cache_balanced">Balanced (read cache + async writeback)</string>
+    <string name="qemu_ram_cache_high">High (larger cache + async writeback)</string>
     <string name="qemu_disk_discard">Discard</string>
     <string name="qemu_disk_detect_zeroes">Detect zeroes</string>
     <string name="qemu_io_poll">Low-latency I/O (polling)</string>
+    <string name="qemu_io_workers">Max file I/O workers per queue context</string>
+    <string name="qemu_nvme_io_threads">NVMe I/O threads</string>
+    <string name="qemu_help_nvme_io_threads">Applies to the NVMe system disk on HengE Windows. One thread handles queues and block I/O together. With two or four block I/O threads, a separate thread handles I/O submission and completion queues. Changes take effect the next time the VM starts.</string>
     <string name="qemu_tpm2">TPM 2.0 device</string>
     <string name="qemu_qcow2_extended_l2">QCOW2 sub-cluster allocation (new images)</string>
     <string name="qemu_qcow2_lazy_refcounts">QCOW2 lazy refcounts (new images)</string>
@@ -1034,10 +1048,12 @@
     <string name="qemu_accel_henge">henge (fast, ARM64 only)</string>
     <string name="qemu_henge_tiered_jit">Async tiered JIT (experimental)</string>
     <string name="qemu_henge_tiered_jit_hint">Optimizes hot code in the background. Takes effect the next time the VM starts.</string>
-    <string name="qemu_bind_cores">CPU cores</string>
+    <string name="qemu_henge_jit_mb">HengE JIT cache size</string>
+    <string name="qemu_henge_jit_auto">Auto</string>
+    <string name="qemu_bind_cores">Henge vCPU cores</string>
     <string name="qemu_bind_cores_none">No pinning</string>
     <string name="qemu_bind_cores_big">Big cores</string>
-    <string name="qemu_bind_cores_hint">QEMU and its vCPU threads run only on the selected cores. Takes effect on the next VM start.</string>
+    <string name="qemu_bind_cores_hint">Selected cores are reserved for Henge vCPUs; network, disk, display, and the QEMU main loop use the remaining online cores. Takes effect on the next VM start.</string>
     <string name="qemu_bind_cores_row">cpu%1$d · %2$s GHz · capacity %3$d</string>
     <string name="qemu_bind_cores_row_nofreq">cpu%1$d · capacity %2$d</string>
 
@@ -1067,7 +1083,8 @@
     <string name="qemu_help_accel">How guest code is executed.\nhenge is the built-in ARM64→ARM64 engine: fastest, CPU only, no GPU.\ntcg is portable software emulation (slower).\nx86_64 always uses tcg.</string>
     <string name="qemu_help_tcg_thread">TCG-only — no effect under henge.\nmulti uses several host threads for translation and is usually faster.\nsingle uses one thread.</string>
     <string name="qemu_help_tb_size">TCG-only: memory for the translated-block JIT cache.\nAuto scales with RAM.\nBigger helps some workloads but costs memory.</string>
-    <string name="qemu_help_bind_cores">Pins QEMU\'s vCPU threads to specific host cores.\nNo pinning lets the OS decide.\nBig cores pins to the fastest cluster for best performance.</string>
+    <string name="qemu_help_henge_jit_mb">The henge JIT\'s own arena, separate from the TCG TB cache.\nA bigger arena flushes less often, but the extra RSS can push a memory-tight phone into swap stutter.\nAuto keeps the engine\'s 256 MB default.</string>
+    <string name="qemu_help_bind_cores">Henge automatically selects the highest-frequency host cores for vCPUs and leaves at least two online cores for QEMU, devices, I/O, and interrupts.</string>
     <string name="x11_input_hint">Type text here</string>
     <string name="x11_input_paste">Paste</string>
     <string name="x11_input_clear">Clear</string>
@@ -1078,4 +1095,29 @@
     <string name="runtime_accelerator">Observed accelerator</string>
     <string name="runtime_accelerator_mixed">Mixed vCPU threads</string>
     <string name="runtime_accelerator_unknown">Not verified</string>
+    <string name="qemu_cpu_performance">CPU performance mode</string>
+    <string name="qemu_cpu_performance_saver">Power saver</string>
+    <string name="qemu_cpu_performance_balanced">Balanced</string>
+    <string name="qemu_cpu_performance_high">High performance</string>
+    <string name="qemu_cpu_performance_extreme">Extreme performance</string>
+    <string name="qemu_cpu_performance_henge_hint">Controls HengE vCPU scheduling and automatic JIT cache size at the next VM start. The system can reduce performance requests under thermal load.</string>
+    <string name="qemu_cpu_performance_tcg_hint">Controls the automatic TCG cache size at the next VM start.</string>
+    <string name="status_cpu_thermal">Android thermal status</string>
+    <string name="status_cpu_thermal_none">Normal</string>
+    <string name="status_cpu_thermal_light">Light</string>
+    <string name="status_cpu_thermal_moderate">Moderate</string>
+    <string name="status_cpu_thermal_severe">Severe</string>
+    <string name="status_cpu_thermal_critical">Critical</string>
+    <string name="status_cpu_thermal_emergency">Emergency</string>
+    <string name="status_cpu_thermal_shutdown">Shutdown</string>
+    <string name="status_cpu_recommended_vcpus">Recommended vCPUs</string>
+    <string name="status_cpu_frequency">Host CPU frequency</string>
+    <string name="status_cpu_prime">Prime</string>
+    <string name="status_cpu_performance">Performance</string>
+    <string name="status_cpu_efficiency">Efficiency</string>
+    <string name="status_cpu_core_label">CPU %1$d · %2$s</string>
+    <string name="status_cpu_core_frequency">Actual %1$s / max %2$s</string>
+    <string name="status_cpu_core_capacity">Capacity %1$s · policy frequency %2$s</string>
+    <string name="status_cpu_thread_usage">QEMU threads · 100% per host core</string>
+    <string name="status_cpu_tb_hit">HengE dispatcher TB cache hits</string>
 </resources>

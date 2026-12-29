@@ -121,7 +121,10 @@ def stage(variant, qemu=None, llvm=None):
             # models that are only present during the full QEMU build.
             # 0032/0033 are engine-side again (cheap host memory stats, the
             # bounded TLBI drop spin).
-            if variant == "page8" and re.match(r"patches/(000[6-9]|0010|001[2-7]|0019|002[013-7]|003[23])-", name):
+            if variant == "page8" and re.match(r"patches/(000[6-9]|0010|001[2-7]|0019|002[013-7]|003[239]|004[01679])-", name):
+                if name.startswith("patches/0047-"):
+                    data = b"".join(chunk for chunk in re.split(rb"(?m)(?=^--- a/)", data)
+                                    if chunk.startswith(b"--- a/accel/henge/engine/"))
                 apply(work, data)
         if llvm is not None:
             manifest["engine_side_static_check_sha256"] = verify_core(work, files, llvm.resolve(strict=True), dest)

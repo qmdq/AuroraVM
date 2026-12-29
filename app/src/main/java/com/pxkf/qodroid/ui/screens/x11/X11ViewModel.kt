@@ -10,8 +10,10 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.pxkf.qodroid.BuildConfig
 import com.pxkf.qodroid.data.repository.SettingsRepository
+import com.pxkf.qodroid.x11.AhbFrameStore
 import com.pxkf.qodroid.x11.AudioStreamer
 import com.pxkf.qodroid.x11.DamageTracker
+import com.pxkf.qodroid.x11.DesktopLatencyStats
 import com.pxkf.qodroid.x11.DisplayBackend
 import com.pxkf.qodroid.x11.EncodingPolicy
 import com.pxkf.qodroid.x11.MemfdClient
@@ -22,6 +24,7 @@ import com.pxkf.qodroid.x11.ResolutionPolicy
 import com.pxkf.qodroid.x11.ResolutionPreset
 import com.pxkf.qodroid.x11.RfbDebugSnapshot
 import com.pxkf.qodroid.x11.RfbProtocolException
+import com.pxkf.qodroid.x11.RfbWriteQueue
 import com.pxkf.qodroid.x11.RotationLock
 import com.pxkf.qodroid.x11.TouchMode
 import com.pxkf.qodroid.x11.VncClient
@@ -45,12 +48,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import com.pxkf.qodroid.engine.LinuxBootMode
+import com.pxkf.qodroid.engine.NeptuneGpuLab
 import com.pxkf.qodroid.engine.VmMode
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import java.io.DataInputStream
+import java.io.BufferedInputStream
 import java.io.File
 import java.io.FilterInputStream
 import java.io.InputStream
@@ -93,6 +97,7 @@ class X11ViewModel @Inject constructor(
 
     @Volatile private var fbW = X11Constants.FB_WIDTH
     @Volatile private var fbH = X11Constants.FB_HEIGHT
+    private var ahbStore: AhbFrameStore? = null
     @Volatile var framebuffer: IntArray = IntArray(fbW * fbH); private set
     // Dedicated lock object so synchronized() is never on the reassigned framebuffer field.
     private val fbLock = Any()
@@ -120,11 +125,15 @@ class X11ViewModel @Inject constructor(
     // renderer can schedule a redraw without the read loop depending on a
     // StateFlow (which conflates and can silently drop damage between ticks).
     @Volatile var onFrame: (() -> Unit)? = null
+    @Volatile var onInteraction: (() -> Unit)? = null
 
     /** Atomically hands the current framebuffer, its dimensions, and the drained
      *  pending damage to [block] under fbLock. */
     fun <T> withFrame(block: (fb: IntArray, fbW: Int, fbH: Int, damage: List<VncRect>) -> T): T =
         synchronized(fbLock) { block(framebuffer, fbW, fbH, damageTracker.drain()) }
+
+    fun takeAhbFrame(fbW: Int, fbH: Int, fullRedraw: Boolean): AhbFrameStore.AhbPresent? =
+        ahbStore?.take(fbW, fbH, fullRedraw)
 
     /**
      * Decide whether a decoded memfd frame is a transient frame-wide all-black
@@ -158,6 +167,15 @@ class X11ViewModel @Inject constructor(
     /** True if every sampled pixel of [frame] has zero R/G/B (black, any alpha). */
     private fun isAllBlack(frame: MemfdFrame): Boolean {
         val p = frame.pixels
+        if (p == null) {
+            val bytes = frame.sourceBytes ?: return true
+            var i = 0
+            while (i + 2 < bytes.size) {
+                if (bytes[i].toInt() != 0 || bytes[i + 1].toInt() != 0 || bytes[i + 2].toInt() != 0) return false
+                i += MEMFD_BLACK_SAMPLE_STRIDE * 4
+            }
+            return true
+        }
         // Sample with a stride (not every pixel) — enough to tell black from real
         // content without a full scan on the decode thread.
         var i = 0
@@ -172,10 +190,11 @@ class X11ViewModel @Inject constructor(
     // assembled in X11SurfaceRenderer. Written from the single-threaded read loop
     // in connect(), read and reset from the render thread via debugSnapshotAndReset().
     private val debugStats = X11DebugStats()
-    // Effective present mode for the current session: whether the renderer
-    // should try a hardware canvas, read from x11-debug.conf's present= key
-    // (debug builds only; release always stays sw).
-    @Volatile var debugPresentHw: Boolean = false; private set
+    // Whether the renderer should try Android's hardware canvas. The memfd
+    // frame source is a plain CPU bitmap, so this only offloads scaling and
+    // Surface composition; it is not a guest 3D driver. Hardware canvases are
+    // full-frame presents and fall back to the software path when unsupported.
+    @Volatile var preferHwPresent: Boolean = false; private set
 
     /** Debug-only: atomically snapshots and resets (bytesRead, updates, copyNanos, rxNanos). */
     fun debugSnapshotAndReset(): RfbDebugSnapshot = debugStats.snapshotAndReset()
@@ -212,11 +231,25 @@ class X11ViewModel @Inject constructor(
     // VNC server. (The initial handshake/negotiate/first-update writes run
     // directly before Connected, where no concurrent write is possible yet.)
     private val rfbDispatcher: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private val rfbWrites = RfbWriteQueue { write ->
+        viewModelScope.launch(rfbDispatcher) { runCatching { write() } }
+    }
+    @Volatile internal var latencyStats: DesktopLatencyStats? = null
+        private set
+    @Volatile private var coalescePointer = true
 
     /** Submit a blocking RFB write onto the serialized writer (never blocks the caller). */
-    private fun submitRfb(block: (OutputStream) -> Unit) {
+    private fun submitRfb(hover: Boolean = false, receivedAt: Long? = null, block: (OutputStream) -> Unit) {
         val out = rfbOut ?: return
-        viewModelScope.launch(rfbDispatcher) { runCatching { block(out) } }
+        val stats = if (receivedAt != null) latencyStats else null
+        rfbWrites.submit(out, hover && coalescePointer) { stream ->
+            val started = if (stats != null) System.nanoTime() else 0L
+            if (stats != null && receivedAt != null) {
+                stats.record(DesktopLatencyStats.Phase.INPUT_QUEUE, started - receivedAt)
+            }
+            block(stream)
+            stats?.record(DesktopLatencyStats.Phase.INPUT_WRITE, System.nanoTime() - started)
+        }
     }
 
     /**
@@ -264,12 +297,19 @@ class X11ViewModel @Inject constructor(
             // a stored MEMFD selection here would open a listener on 5902 that
             // nothing ever connects to — the viewer sits on a blank screen while
             // a manual VNC client on 5900 works. Force the RFB path there.
-            val backend = if (vmMode == VmMode.LINUX && bootMode == LinuxBootMode.ALPINE) {
+            val neptune = vmMode == VmMode.WINDOWS && withTimeoutOrNull(2000) {
+                NeptuneGpuLab.enabled(settings.vmArch.first(), vmMode, settings.qemuGpuMode.first())
+            } == true
+            val backend = if (neptune || (vmMode == VmMode.LINUX && bootMode == LinuxBootMode.ALPINE)) {
                 DisplayBackend.VNC
             } else {
                 requested
             }
-            connectResolved(backend, epoch)
+            val ahbPresent = withTimeoutOrNull(2000) { settings.qemuAhbPresent.first() } ?: true
+            val debugConfig = if (BuildConfig.DEBUG) {
+                withContext(Dispatchers.IO) { X11DebugConfig.read(context) }
+            } else null
+            connectResolved(backend, epoch, ahbPresent, vmMode == VmMode.WINDOWS, debugConfig)
         }
     }
 
@@ -302,9 +342,23 @@ class X11ViewModel @Inject constructor(
     }
 
     /** Dispatch to the memfd or RFB session for [backend]. Runs on [viewModelScope]. */
-    private fun connectResolved(backend: DisplayBackend, epoch: Int) {
+    private fun connectResolved(
+        backend: DisplayBackend,
+        epoch: Int,
+        ahbPresent: Boolean,
+        windowsDesktop: Boolean,
+        debugConfig: X11DebugConfig.Config?,
+    ) {
+        latencyStats = if (debugConfig?.latency == true) DesktopLatencyStats() else null
+        coalescePointer = windowsDesktop && debugConfig?.coalescePointer != false
+        val fastReceive = windowsDesktop && debugConfig?.bufferedReceive != false
+        // GPU present applies to both VNC and MEMFD: the viewer has already
+        // decoded/applied the guest pixels into a CPU framebuffer by this point,
+        // so Android can still own the expensive scale-and-present step. An
+        // explicit x11-debug.conf `present=sw` (or runtime fallback) disables it.
+        preferHwPresent = true
         if (backend == DisplayBackend.MEMFD) {
-            connectMemfd()
+            connectMemfd(ahbPresent)
             return
         }
         sessionJob = viewModelScope.launch(Dispatchers.IO) {
@@ -329,14 +383,18 @@ class X11ViewModel @Inject constructor(
                     val target = addressOverride ?: InetSocketAddress("127.0.0.1", port)
                     _vncAddress.value = "${target.hostString}:${target.port}"
                     sock.connect(target, 2000)
+                    // RFB sends input and update requests as small, separate writes.
+                    sock.tcpNoDelay = true
                     val rawInp = sock.getInputStream()
                     // Debug-only (BuildConfig.DEBUG): counts bytes read off the RFB
                     // socket for the X11Stats log; never wrapped in a release build.
-                    val inp: InputStream = if (BuildConfig.DEBUG) {
+                    val counted: InputStream = if (BuildConfig.DEBUG) {
                         CountingInputStream(rawInp) { n -> debugStats.addBytes(n) }
                     } else rawInp
+                    val inp = if (fastReceive) {
+                        BufferedInputStream(counted, 64 * 1024)
+                    } else counted
                     val out = sock.getOutputStream()
-                    rfbOut = out
                     // Each RFB session is a fresh zlib stream; reset the ZRLE inflater
                     // before the read loop so a reconnect doesn't feed a finished/leftover
                     // inflater (which yields corrupt output or DataFormatException).
@@ -348,14 +406,11 @@ class X11ViewModel @Inject constructor(
                     // "no screen corruption" baseline. A ZRLE session that hits
                     // a protocol error falls back to Raw for the rest of the
                     // ViewModel's lifetime (see EncodingPolicy).
-                    val wantZrle = if (BuildConfig.DEBUG) {
-                        val cfg = X11DebugConfig.read(context)
-                        debugPresentHw = cfg.presentHw
-                        Log.d("X11Stats", "debug-config encoding=${cfg.encodingName} present=${if (cfg.presentHw) "hw" else "sw"}")
-                        cfg.wantZrle
-                    } else {
-                        false
+                    if (debugConfig != null) {
+                        preferHwPresent = debugConfig.presentHw
+                        Log.d("X11Stats", "debug-config encoding=${debugConfig.encodingName} present=${if (debugConfig.presentHw) "hw" else "sw"}")
                     }
+                    val wantZrle = debugConfig?.wantZrle ?: false
                     val encodings = EncodingPolicy.encodingsFor(wantZrle, zrleDisabled)
                     val usesZrle = encodings === VncClient.ZRLE_ENCODINGS
                     if (BuildConfig.DEBUG) debugStats.encodingName = if (usesZrle) "zrle" else "raw"
@@ -365,6 +420,7 @@ class X11ViewModel @Inject constructor(
                     sessionUsedZrle = usesZrle
                     if (desiredW > 0) VncClient.requestDesktopSize(out, screenId, desiredW, desiredH)
                     VncClient.requestFramebufferUpdate(out, w = fbW, h = fbH, incremental = false)
+                    rfbOut = out
                     _connection.value = X11ConnectionState.Connected
                     startFpsTicker()
                     // Audio only exists for the Alpine guest: AudioStreamer dials
@@ -385,6 +441,7 @@ class X11ViewModel @Inject constructor(
                         if (BuildConfig.DEBUG) {
                             val rxElapsed = System.nanoTime() - rxT0
                             debugStats.recordRx(rxElapsed)
+                            latencyStats?.record(DesktopLatencyStats.Phase.VNC_RECEIVE_DECODE, rxElapsed)
                         }
                         val ns = upd.newSize
                         if (ns != null && (ns.w != fbW || ns.h != fbH)) {
@@ -418,9 +475,14 @@ class X11ViewModel @Inject constructor(
                             // from it), so only the damaged row-ranges need copying into
                             // the framebuffer the renderer reads.
                             for (r in upd.damage) {
-                                for (row in 0 until r.h) {
-                                    val base = (r.y + row) * fbW + r.x
-                                    System.arraycopy(scratch, base, framebuffer, base, r.w)
+                                if (r.x == 0 && r.w == fbW && fastReceive) {
+                                    val base = r.y * fbW
+                                    System.arraycopy(scratch, base, framebuffer, base, r.w * r.h)
+                                } else {
+                                    for (row in 0 until r.h) {
+                                        val base = (r.y + row) * fbW + r.x
+                                        System.arraycopy(scratch, base, framebuffer, base, r.w)
+                                    }
                                 }
                             }
                             damageTracker.add(upd.damage)
@@ -428,9 +490,12 @@ class X11ViewModel @Inject constructor(
                         if (BuildConfig.DEBUG) {
                             val elapsed = System.nanoTime() - debugT0
                             debugStats.recordUpdate(elapsed)
+                            latencyStats?.record(DesktopLatencyStats.Phase.FRAMEBUFFER_APPLY, elapsed)
                         }
-                        frameCount++
-                        onFrame?.invoke()
+                        if (upd.damage.isNotEmpty() || !fastReceive) {
+                            frameCount++
+                            onFrame?.invoke()
+                        }
                         // Same serialized path as input writes: queued FIFO behind any
                         // in-flight pointer/key message rather than colliding with it on
                         // the socket. Cadence is unchanged (one request per frame); the
@@ -494,9 +559,20 @@ class X11ViewModel @Inject constructor(
      * damage the renderer already consumes. No RFB handshake, no ZRLE decode —
      * QEMU pushes full frames and we blit. Runs until [disconnect] stops it.
      */
-    private fun connectMemfd() {
+    private fun connectMemfd(ahbPresent: Boolean) {
         _vncAddress.value = "memfd 127.0.0.1:${X11Constants.MEMFD_PORT}"
         stopMemfd()
+        // Recreate the ring for this session/geometry. If AHB allocation or the
+        // small native library is unavailable, rawBytes stays false and MEMFD
+        // uses the proven IntArray -> Bitmap path unchanged.
+        ahbStore = if (ahbPresent) {
+            runCatching { AhbFrameStore(fbW, fbH) }
+                .onFailure { Log.w("X11ViewModel", "AHB store init failed", it) }
+                .getOrNull()
+        } else {
+            null
+        }
+        val rawBytes = ahbStore?.available == true
         // memfd only carries the guest->app pixel stream (display). Pointer and
         // keyboard input travel the opposite way over a separate RFB socket, so a
         // memfd session still dials QEMU's -vnc for input even though it never
@@ -506,6 +582,7 @@ class X11ViewModel @Inject constructor(
             val sock = Socket()
             try {
                 sock.connect(InetSocketAddress("127.0.0.1", X11Constants.QEMU_VNC_PORT), 3000)
+                sock.tcpNoDelay = true
                 val inp = sock.getInputStream()
                 val out = sock.getOutputStream()
                 VncClient.handshake(inp, out)
@@ -517,7 +594,11 @@ class X11ViewModel @Inject constructor(
                 runCatching { sock.close() }
             }
         }
-        val client = MemfdClient(X11Constants.MEMFD_PORT, onFrame = memfdFrame@{ frame ->
+        val client = MemfdClient(
+            X11Constants.MEMFD_PORT,
+            onFrame = memfdFrame@{ frame ->
+            val stats = latencyStats
+            val started = if (stats != null) System.nanoTime() else 0L
             // MemfdClient's decode thread; marshal framebuffer swap under fbLock.
             synchronized(fbLock) {
                 if (frame.frameWidth != fbW || frame.frameHeight != fbH) {
@@ -531,6 +612,14 @@ class X11ViewModel @Inject constructor(
                     // legitimately re-blits from black).
                     hasShownContent = false
                     blackSkipCount = 0
+                    ahbStore?.close()
+                    ahbStore = if (ahbPresent) {
+                        runCatching { AhbFrameStore(fbW, fbH) }
+                            .onFailure { Log.w("X11ViewModel", "AHB store resize failed", it) }
+                            .getOrNull()
+                    } else {
+                        null
+                    }
                 }
                 // Swallow a transient frame-wide all-black rect (the single-card
                 // ramfb surface invalidating on a menu redraw) so the desktop
@@ -539,14 +628,20 @@ class X11ViewModel @Inject constructor(
                 // Blit just the dirty rectangle into the framebuffer and mark
                 // only that region damaged, so a desktop redraw costs a small
                 // copy instead of a full-surface one.
-                val fb = framebuffer
-                var src = 0
-                for (r in 0 until frame.h) {
-                    System.arraycopy(frame.pixels, src, fb, (frame.y + r) * fbW + frame.x, frame.w)
-                    src += frame.w
+                val store = ahbStore
+                if (store?.available == true) {
+                    store.write(frame)
+                } else if (frame.pixels != null) {
+                    val fb = framebuffer
+                    var src = 0
+                    for (r in 0 until frame.h) {
+                        System.arraycopy(frame.pixels, src, fb, (frame.y + r) * fbW + frame.x, frame.w)
+                        src += frame.w
+                    }
+                    damageTracker.add(listOf(VncRect(frame.x, frame.y, frame.w, frame.h)))
                 }
-                damageTracker.add(listOf(VncRect(frame.x, frame.y, frame.w, frame.h)))
             }
+            stats?.record(DesktopLatencyStats.Phase.FRAMEBUFFER_APPLY, System.nanoTime() - started)
             frameCount++
             // First real frame: the desktop is up, so retire the boot hint.
             if (!memfdGotFrame) {
@@ -554,12 +649,15 @@ class X11ViewModel @Inject constructor(
                 _memfdBootHint.value = false
             }
             onFrame?.invoke()
-        }, onError = { e ->
+            },
+            onError = { e ->
             Log.w("X11ViewModel", "memfd listener error", e)
             stopFpsTicker()
             _memfdBootHint.value = false
             _connection.value = X11ConnectionState.Failed(X11Failure.Dropped)
-        })
+            },
+            rawBytes = rawBytes,
+        )
         memfdClient = client
         client.start()
         // The listener is up as soon as start() binds the port; QEMU dials in
@@ -587,6 +685,8 @@ class X11ViewModel @Inject constructor(
         rfbOut = null
         memfdClient?.stop()
         memfdClient = null
+        ahbStore?.close()
+        ahbStore = null
         memfdHintJob?.cancel()
         memfdHintJob = null
         memfdGotFrame = false
@@ -805,6 +905,10 @@ class X11ViewModel @Inject constructor(
                 kotlinx.coroutines.delay(1000)
                 _fps.value = frameCount.toInt()
                 frameCount = 0
+                latencyStats?.drain()?.forEach { (phase, s) ->
+                    Log.i("DesktopLatency", "$phase n=${s.count} dropped=${s.dropped} " +
+                        "mean_us=${s.meanUs} p50_us=${s.p50Us} p95_us=${s.p95Us} p99_us=${s.p99Us}")
+                }
             }
         }
     }
@@ -874,12 +978,18 @@ class X11ViewModel @Inject constructor(
         submitRfb { VncClient.requestDesktopSize(it, screenId, t.w, t.h) }
     }
 
-    fun sendPointer(x: Int, y: Int, buttonMask: Int) {
-        submitRfb { VncClient.sendPointer(it, x, y, buttonMask) }
+    fun sendPointer(x: Int, y: Int, buttonMask: Int, hover: Boolean = false) {
+        val receivedAt = latencyStats?.let { System.nanoTime() }
+        onInteraction?.invoke()
+        submitRfb(hover = hover && buttonMask == 0, receivedAt = receivedAt) {
+            VncClient.sendPointer(it, x, y, buttonMask)
+        }
     }
 
     fun sendKey(keysym: Int, down: Boolean) {
-        submitRfb { VncClient.sendKey(it, keysym, down) }
+        val receivedAt = latencyStats?.let { System.nanoTime() }
+        onInteraction?.invoke()
+        submitRfb(receivedAt = receivedAt) { VncClient.sendKey(it, keysym, down) }
     }
 
     /**
@@ -906,7 +1016,7 @@ class X11ViewModel @Inject constructor(
 
     fun moveTo(x: Int, y: Int) {
         cursor.value = android.graphics.Point(x.coerceIn(0, fbW - 1), y.coerceIn(0, fbH - 1))
-        sendPointer(cursor.value.x, cursor.value.y, heldButtons)
+        sendPointer(cursor.value.x, cursor.value.y, heldButtons, hover = true)
     }
 
     fun press(button: Int) {
@@ -927,8 +1037,9 @@ class X11ViewModel @Inject constructor(
     fun mouseUpdate(x: Int, y: Int, mask: Int) {
         val nx = x.coerceIn(0, fbW - 1); val ny = y.coerceIn(0, fbH - 1)
         cursor.value = android.graphics.Point(nx, ny)
+        val hover = mask == 0 && heldButtons == 0
         heldButtons = mask
-        sendPointer(nx, ny, heldButtons)
+        sendPointer(nx, ny, heldButtons, hover = hover)
     }
 
     fun scroll(up: Boolean, ticks: Int = 1) {
@@ -1017,11 +1128,15 @@ private class X11DebugStats {
  * for that key.
  */
 private object X11DebugConfig {
-    class Config(val wantZrle: Boolean, val encodingName: String, val presentHw: Boolean)
+    class Config(val wantZrle: Boolean, val encodingName: String, val presentHw: Boolean,
+                 val latency: Boolean, val coalescePointer: Boolean, val bufferedReceive: Boolean)
 
     fun read(context: Context): Config {
         var encodingName = "raw"
-        var presentName = "sw"
+        var presentName = "auto"
+        var latency = false
+        var coalescePointer = true
+        var bufferedReceive = true
         runCatching {
             val f = File(context.filesDir, "x11-debug.conf")
             if (f.isFile) {
@@ -1031,6 +1146,9 @@ private object X11DebugConfig {
                         when (parts[0].trim()) {
                             "encoding" -> encodingName = parts[1].trim()
                             "present" -> presentName = parts[1].trim()
+                                "latency" -> latency = parts[1].trim() == "1"
+                                "coalesce_pointer" -> coalescePointer = parts[1].trim() != "0"
+                                "buffered_receive" -> bufferedReceive = parts[1].trim() != "0"
                         }
                     }
                 }
@@ -1040,7 +1158,10 @@ private object X11DebugConfig {
         return Config(
             wantZrle = zrle,
             encodingName = if (zrle) "zrle" else "raw",
-            presentHw = presentName == "hw",
+            presentHw = presentName != "sw",
+            latency = latency,
+            coalescePointer = coalescePointer,
+            bufferedReceive = bufferedReceive,
         )
     }
 }

@@ -11,6 +11,18 @@ VARIANTS = {"henge": 0, "before": 10, "indexed": 12, "poll": 13, "qalign": 14}
 if os.environ.get("AURORA_BENCH") == "v8":
     OUT = ROOT / "build/bench-v8"
     VARIANTS = {"henge": 0, "qalign": 14, "request": 15}
+if os.environ.get("AURORA_BENCH") == "pair":
+    OUT = ROOT / "build/bench-pair"
+    VARIANTS = {"r0039": 39}
+if os.environ.get("AURORA_BENCH") == "interaction":
+    OUT = ROOT / "build/desktop-interaction"
+    VARIANTS = {"r0049": 49}
+if os.environ.get("AURORA_BENCH") == "desktop":
+    OUT = ROOT / "build/bench-desktop"
+    VARIANTS = {"r0041": 41, "wake-experiment": 41}
+if os.environ.get("AURORA_BENCH") == "cpu-perf":
+    OUT = ROOT / "build/bench-cpu-perf"
+    VARIANTS = {"r0045": 45, "r0047": 47}
 if os.environ.get("AURORA_BENCH") == "chain":
     OUT = ROOT / "build/bench-chain"
     VARIANTS = {"r0025": 25, "r0026": 26, "r0027": 27, "r0033": 33}
@@ -29,11 +41,19 @@ def build(variant, race=False):
         if variant != "henge":
             recipe.apply(work, b"".join(c for c in re.split(rb"(?m)(?=^--- a/)", source("0002-henge-accel.patch"))
                                         if c.startswith((b"--- a/accel/henge/", b"--- a/include/system/henge-"))))
-            for path in sorted(recipe.OVERLAY.glob("*.patch")):
+            for path in sorted(recipe.OVERLAY.glob("[0-9][0-9][0-9][0-9]-*.patch")):
                 # 0011 replaces a Henge patch via the recipe; 0018/0022 touch QEMU's NVMe device.
                 if path.name.startswith(("0011-", "0018-", "0022-", "0028-", "0029-", "0030-", "0031-")) or int(path.name[:4]) > VARIANTS[variant]:
                     continue
-                recipe.apply(work, path.read_bytes().replace(b"\r\n", b"\n"))
+                data = path.read_bytes().replace(b"\r\n", b"\n")
+                if VARIANTS[variant] >= 39 and int(path.name[:4]) > 33:
+                    data = b"".join(c for c in re.split(rb"(?m)(?=^--- a/)", data)
+                                    if c.startswith(b"--- a/accel/henge/engine/"))
+                    if not data:
+                        continue
+                recipe.apply(work, data)
+            if variant == "wake-experiment":
+                recipe.apply(work, (HERE / "wake-edge-experiment.patch").read_bytes().replace(b"\r\n", b"\n"))
         e = work / "accel/henge/engine"
         sources = sorted((e / "core").glob("*.c")) + [
             e / p for p in ("devices/gicv3.c", "compat/plat_linux.c", "host/jit_region_linux.c", "host/enter_elf.S")]

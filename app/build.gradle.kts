@@ -25,18 +25,34 @@ val podroidQemuVersionX8664 =
 // engine patches that are not promoted to the stable branch yet; auroraEngineRev
 // is the highest patch enabled in build-tools/prepare-aurora-native.py.
 val auroraChannel = "test"
-val auroraEngineRev = "0035"
+val auroraEngineRev = "0050"
 val auroraVersionSuffix = if (auroraChannel == "test") "-r$auroraEngineRev-Test" else ""
+val auroraLab = providers.gradleProperty("auroraLab").orNull == "true"
+val neptuneLab = providers.gradleProperty("auroraNeptuneLab").orNull == "true"
+require(!neptuneLab || auroraLab) { "auroraNeptuneLab requires auroraLab=true" }
 
 android {
     namespace = "com.pxkf.qodroid"
     ndkVersion = providers.gradleProperty("auroraNdk").getOrElse("27.3.13750724")
-    if (providers.gradleProperty("auroraLab").orNull == "true") {
+    externalNativeBuild {
+        cmake {
+            path = file("../build-tools/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
+    if (auroraLab) {
         val tpmOutput = layout.buildDirectory.dir("aurora-tpm").get().asFile
         sourceSets.getByName("debug").apply {
             jniLibs.srcDir(tpmOutput.resolve("jniLibs"))
             assets.srcDir(tpmOutput.resolve("assets"))
         }
+    }
+    if (neptuneLab) {
+        val neptuneJni = rootProject.file("build/neptune-apk/jniLibs")
+        check(neptuneJni.resolve("arm64-v8a/libaurora-neptune-qemu.so").isFile) {
+            "Stage the Neptune lab libraries with build-tools/stage-neptune-apk.py first"
+        }
+        sourceSets.getByName("debug").jniLibs.srcDir(neptuneJni)
     }
     compileSdk {
         version = release(36) {
@@ -50,9 +66,15 @@ android {
         targetSdk = 36
         versionCode = 40
         versionName = "2.0.7"
+        buildConfigField("boolean", "NEPTUNE_LAB", "false")
         buildConfigField("String", "QEMU_VERSION", "\"$podroidQemuVersion\"")
         buildConfigField("String", "QEMU_VERSION_AARCH64", "\"$podroidQemuVersionAarch64\"")
         buildConfigField("String", "QEMU_VERSION_X86_64", "\"$podroidQemuVersionX8664\"")
+        externalNativeBuild {
+            cmake {
+                arguments += "-DANDROID_STL=none"
+            }
+        }
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -85,7 +107,7 @@ android {
         // build environments, allowing adb install -r to overwrite-install
         // regardless of which machine produced the APK.
         getByName("debug") {
-            storeFile     = if (providers.gradleProperty("auroraLab").orNull == "true") {
+            storeFile     = if (auroraLab) {
                 file(System.getProperty("user.home") + "/.android/debug.keystore")
             } else file("debug.keystore")
             storePassword = "android"
@@ -96,10 +118,19 @@ android {
 
     buildTypes {
         debug {
-            if (providers.gradleProperty("auroraLab").orNull == "true") {
+            if (auroraLab) {
                 applicationIdSuffix = ".aurorajit"
                 versionNameSuffix = "-AuroraJIT" + auroraVersionSuffix
                 packaging.jniLibs.keepDebugSymbols += "**/libqemu-system-aarch64.so"
+            }
+            if (neptuneLab) {
+                versionNameSuffix += "-Neptune"
+                buildConfigField("boolean", "NEPTUNE_LAB", "true")
+                packaging.jniLibs.keepDebugSymbols += setOf(
+                    "**/libaurora-neptune-*.so", "**/libavmvk.so", "**/libavmvirgl.so",
+                    "**/librutabaga_gfx_ffi.so", "**/libdxvk_*.so", "**/libturnip.so",
+                    "**/libc++_shared.so",
+                )
             }
             isDebuggable = true
             isJniDebuggable = true

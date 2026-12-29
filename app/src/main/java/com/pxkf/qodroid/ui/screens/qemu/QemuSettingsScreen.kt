@@ -21,7 +21,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.HelpOutline
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -42,8 +41,12 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.pxkf.qodroid.R
+import com.pxkf.qodroid.engine.HengeDebugConfig
+import com.pxkf.qodroid.engine.QemuEngine
+import com.pxkf.qodroid.engine.QemuCpuPerformance
 import com.pxkf.qodroid.engine.ARM64_SELECTABLE_CPUS
 import com.pxkf.qodroid.engine.LinuxBootMode
+import com.pxkf.qodroid.engine.NeptuneGpuLab
 import com.pxkf.qodroid.engine.VmArch
 import com.pxkf.qodroid.engine.VmMode
 import com.pxkf.qodroid.engine.cpuMatches
@@ -76,28 +79,35 @@ fun QemuSettingsScreen(
     val soundCard by viewModel.soundCard.collectAsStateWithLifecycle()
     val diskCache by viewModel.diskCache.collectAsStateWithLifecycle()
     val diskAio by viewModel.diskAio.collectAsStateWithLifecycle()
+    val ramCacheMode by viewModel.ramCacheMode.collectAsStateWithLifecycle()
+    val ramCacheMb by viewModel.ramCacheMb.collectAsStateWithLifecycle()
     val nativeAioSupported by viewModel.nativeAioSupported.collectAsStateWithLifecycle()
     val diskDiscard by viewModel.diskDiscard.collectAsStateWithLifecycle()
     val diskDetectZeroes by viewModel.diskDetectZeroes.collectAsStateWithLifecycle()
     val nicModel by viewModel.nicModel.collectAsStateWithLifecycle()
     val vgaModel by viewModel.vgaModel.collectAsStateWithLifecycle()
     val gpuMode by viewModel.gpuMode.collectAsStateWithLifecycle()
+    val ahbPresent by viewModel.ahbPresent.collectAsStateWithLifecycle()
     val usbController by viewModel.usbController.collectAsStateWithLifecycle()
     val usbTablet by viewModel.usbTablet.collectAsStateWithLifecycle()
+    val cpuPerformance by viewModel.cpuPerformance.collectAsStateWithLifecycle()
     val tcgThread by viewModel.tcgThread.collectAsStateWithLifecycle()
     val tbSizeMb by viewModel.tbSizeMb.collectAsStateWithLifecycle()
     val qemuAccel by viewModel.qemuAccel.collectAsStateWithLifecycle()
     val hengeTieredJit by viewModel.hengeTieredJit.collectAsStateWithLifecycle()
     val hengeTieredJitSupported by viewModel.hengeTieredJitSupported.collectAsStateWithLifecycle()
+    val hengeJitMb by viewModel.hengeJitMb.collectAsStateWithLifecycle()
     val highmem by viewModel.highmem.collectAsStateWithLifecycle()
     val ioPoll by viewModel.ioPoll.collectAsStateWithLifecycle()
+    val ioWorkers by viewModel.ioWorkers.collectAsStateWithLifecycle()
+    val nvmeIoThreads by viewModel.nvmeIoThreads.collectAsStateWithLifecycle()
+    val nvmeIoThreadsSupported by viewModel.nvmeIoThreadsSupported.collectAsStateWithLifecycle()
     val tpm2 by viewModel.tpm2.collectAsStateWithLifecycle()
     val qcow2ExtendedL2 by viewModel.qcow2ExtendedL2.collectAsStateWithLifecycle()
     val qcow2LazyRefcounts by viewModel.qcow2LazyRefcounts.collectAsStateWithLifecycle()
     val qemuDns by viewModel.qemuDns.collectAsStateWithLifecycle()
     val qemuTimeSync by viewModel.qemuTimeSync.collectAsStateWithLifecycle()
     val ramMb by viewModel.ramMb.collectAsStateWithLifecycle()
-    val bindCores by viewModel.bindCores.collectAsStateWithLifecycle()
     val vmArch by viewModel.vmArch.collectAsStateWithLifecycle()
     val vmMode by viewModel.vmMode.collectAsStateWithLifecycle()
     val linuxBootMode by viewModel.linuxBootMode.collectAsStateWithLifecycle()
@@ -149,16 +159,24 @@ fun QemuSettingsScreen(
     // arch's default instead of a stale leftover, without mutating the stored value.
     val gpuX86Only = setOf("std", "cirrus", "vmware", "qxl", "virtio-vga")
     val gpuArmOnly = setOf("ramfb", "virtio-gpu", "ramfb+virtio-gpu")
-    val gpuValidForArch = when (vmArch) {
-        VmArch.ARM64 -> gpuMode !in gpuX86Only
-        VmArch.X86_64 -> gpuMode !in gpuArmOnly
+    val gpuValidForArch = when {
+        gpuMode == NeptuneGpuLab.MODE -> NeptuneGpuLab.available(vmArch, vmMode)
+        vmArch == VmArch.ARM64 -> gpuMode !in gpuX86Only
+        else -> gpuMode !in gpuArmOnly
     }
     val effectiveGpu = when {
+        gpuMode == NeptuneGpuLab.MODE && gpuValidForArch -> stringResource(R.string.qemu_gpu_neptune_lab)
         gpuMode != "auto" && gpuValidForArch -> gpuMode
         vmArch == VmArch.X86_64 -> "auto ($vgaModel)"
         vmMode == VmMode.WINDOWS -> stringResource(R.string.qemu_gpu_auto_ramfb)
         else -> stringResource(R.string.qemu_gpu_auto_virtio)
     }
+    // AHB present mirrors whichever surface MEMFD exposes; it does not require
+    // virtio-gpu. It is unavailable only when QEMU has no display device.
+    val effectiveGpuRaw = if (gpuMode != "auto" && gpuValidForArch) gpuMode else "auto"
+    val ahbSupported = vmArch == VmArch.ARM64 &&
+        (vmMode == VmMode.WINDOWS || linuxBootMode == LinuxBootMode.UEFI_DISK) &&
+        effectiveGpuRaw !in setOf("none", NeptuneGpuLab.MODE)
     // Henge only executes an aarch64 guest; the engine falls back to TCG on
     // x86_64, so mirror that here instead of showing a stale "henge".
     val autoMachineLabel = stringResource(
@@ -170,8 +188,6 @@ fun QemuSettingsScreen(
     // the option below) instead of showing a setting that never takes effect.
     val effectiveDiskAio = if (diskAio == "native" && !nativeAioSupported) "threads" else diskAio
     var editingField by remember { mutableStateOf<EditingField?>(null) }
-    var showBindCores by remember { mutableStateOf(false) }
-    var pendingCores by remember { mutableStateOf<Set<Int>>(emptySet()) }
     var showHelp by remember { mutableStateOf(false) }
 
     Scaffold(
@@ -296,6 +312,39 @@ fun QemuSettingsScreen(
             }
             item {
                 PodroidListRow(
+                    label = stringResource(R.string.qemu_ram_cache_mode),
+                    value = ramCacheMode,
+                    onClick = { editingField = EditingField.RamCacheMode },
+                )
+            }
+            if (ramCacheMode != "off") {
+                item {
+                    PodroidListRow(
+                        label = stringResource(R.string.qemu_ram_cache_size),
+                        value = if (ramCacheMb <= 0) stringResource(R.string.qemu_ram_cache_auto)
+                        else "${ramCacheMb}MB",
+                        onClick = { editingField = EditingField.RamCacheMb },
+                    )
+                }
+            }
+            if (vmMode == VmMode.WINDOWS && hengeAccel && diskInterface == "nvme" && nvmeIoThreadsSupported) {
+                item {
+                    PodroidListRow(
+                        label = stringResource(R.string.qemu_nvme_io_threads),
+                        value = nvmeIoThreadsLabel(nvmeIoThreads),
+                        onClick = { editingField = EditingField.NvmeIoThreads },
+                    )
+                }
+            }
+            item {
+                PodroidListRow(
+                    label = stringResource(R.string.qemu_io_workers),
+                    value = ioWorkersLabel(ioWorkers),
+                    onClick = { editingField = EditingField.IoWorkers },
+                )
+            }
+            item {
+                PodroidListRow(
                     label = stringResource(R.string.qemu_disk_discard),
                     value = diskDiscard,
                     onClick = { editingField = EditingField.DiskDiscard },
@@ -383,6 +432,26 @@ fun QemuSettingsScreen(
                     onClick = { editingField = EditingField.GpuMode },
                 )
             }
+            if (vmArch == VmArch.ARM64) {
+                item {
+                    ToggleRow(
+                        label = stringResource(R.string.qemu_ahb_present),
+                        checked = ahbPresent,
+                        onChange = viewModel::setAhbPresent,
+                        enabled = ahbSupported,
+                    )
+                }
+                if (!ahbSupported || effectiveGpuRaw == "none") {
+                    item {
+                        Text(
+                            text = stringResource(R.string.qemu_ahb_present_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = PodroidTokens.Spacing.XS),
+                        )
+                    }
+                }
+            }
 
             item {
                 PodroidListRow(
@@ -411,6 +480,23 @@ fun QemuSettingsScreen(
 
             // ── Performance ──
             item { PodroidSectionLabel(stringResource(R.string.qemu_section_performance)) }
+            if (vmArch == VmArch.ARM64 && vmMode == VmMode.WINDOWS) {
+                item {
+                    PodroidListRow(
+                        label = stringResource(R.string.qemu_cpu_performance),
+                        value = stringResource(QemuCpuPerformance.fromSetting(cpuPerformance).label),
+                        onClick = { editingField = EditingField.CpuPerformance },
+                    )
+                    Text(
+                        text = stringResource(
+                            if (hengeAccel) R.string.qemu_cpu_performance_henge_hint
+                            else R.string.qemu_cpu_performance_tcg_hint,
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
             item {
                 PodroidListRow(
                     label = stringResource(R.string.qemu_accel),
@@ -433,6 +519,16 @@ fun QemuSettingsScreen(
                     )
                 }
             }
+            if (hengeAccel) {
+                item {
+                    PodroidListRow(
+                        label = stringResource(R.string.qemu_henge_jit_mb),
+                        value = if (hengeJitMb == 0) stringResource(R.string.qemu_henge_jit_auto)
+                                else "${hengeJitMb}MB",
+                        onClick = { editingField = EditingField.HengeJitMb },
+                    )
+                }
+            }
             // TCG-only knobs: the henge accelerator runs its own JIT and never
             // receives -accel tcg, so thread/tb-size have no effect there. Showing
             // them under henge made users tune a value that does nothing.
@@ -452,14 +548,6 @@ fun QemuSettingsScreen(
                     )
                 }
             }
-            item {
-                PodroidListRow(
-                    label = stringResource(R.string.qemu_bind_cores),
-                    value = bindCores.ifBlank { stringResource(R.string.qemu_bind_cores_none) },
-                    onClick = { pendingCores = bindCores.split(',', ' ').mapNotNull { it.trim().toIntOrNull() }.toSet(); showBindCores = true },
-                )
-            }
-
             item { Spacer(Modifier.height(PodroidTokens.Spacing.LG)) }
         }
     }
@@ -481,6 +569,10 @@ fun QemuSettingsScreen(
                 EditingField.IsoInterface -> isoInterface
                 EditingField.DiskCache -> diskCache
                 EditingField.DiskAio -> effectiveDiskAio
+                EditingField.RamCacheMode -> ramCacheMode
+                EditingField.RamCacheMb -> ramCacheMb.toString()
+                EditingField.NvmeIoThreads -> nvmeIoThreads.toString()
+                EditingField.IoWorkers -> ioWorkers.coerceIn(QemuEngine.IO_WORKER_OPTIONS).toString()
                 EditingField.DiskDiscard -> diskDiscard
                 EditingField.DiskDetectZeroes -> diskDetectZeroes
                 EditingField.NicModel -> nicModel
@@ -488,8 +580,10 @@ fun QemuSettingsScreen(
                 EditingField.GpuMode -> if (gpuValidForArch) gpuMode else "auto"
                 EditingField.UsbController -> usbController
                 EditingField.Accelerator -> effectiveAccel
+                EditingField.CpuPerformance -> cpuPerformance
                 EditingField.TcgThread -> tcgThread
                 EditingField.TbSize -> tbSizeMb.toString()
+                EditingField.HengeJitMb -> hengeJitMb.toString()
                 EditingField.Dns -> if (qemuDns == "auto" || qemuDns.isBlank()) stringResource(R.string.qemu_dns_auto_label) else qemuDns
                 EditingField.SoundCard -> soundCard
                 else -> ""
@@ -504,6 +598,10 @@ fun QemuSettingsScreen(
                     EditingField.IsoInterface -> viewModel.setIsoInterface(value)
                     EditingField.DiskCache -> viewModel.setDiskCache(value)
                     EditingField.DiskAio -> viewModel.setDiskAio(value)
+                    EditingField.RamCacheMode -> viewModel.setRamCacheMode(value)
+                    EditingField.RamCacheMb -> viewModel.setRamCacheMb(value.toIntOrNull() ?: 1024)
+                    EditingField.NvmeIoThreads -> viewModel.setNvmeIoThreads(value.toInt())
+                    EditingField.IoWorkers -> viewModel.setIoWorkers(value.toInt())
                     EditingField.DiskDiscard -> viewModel.setDiskDiscard(value)
                     EditingField.DiskDetectZeroes -> viewModel.setDiskDetectZeroes(value)
                     EditingField.NicModel -> viewModel.setNicModel(value)
@@ -511,8 +609,10 @@ fun QemuSettingsScreen(
                     EditingField.GpuMode -> viewModel.setGpuMode(value)
                     EditingField.UsbController -> viewModel.setUsbController(value)
                     EditingField.Accelerator -> viewModel.setQemuAccel(value)
+                    EditingField.CpuPerformance -> viewModel.setCpuPerformance(value)
                     EditingField.TcgThread -> viewModel.setTcgThread(value)
                     EditingField.TbSize -> viewModel.setTbSizeMb(value.toIntOrNull() ?: 0)
+                    EditingField.HengeJitMb -> viewModel.setHengeJitMb(value.toIntOrNull() ?: 0)
                     EditingField.Dns -> viewModel.setQemuDns(value)
                     EditingField.SoundCard -> viewModel.setSoundCard(value)
                     else -> {}
@@ -522,119 +622,23 @@ fun QemuSettingsScreen(
         )
     }
 
-    if (showBindCores) {
-        BindCoresDialog(
-            selected = pendingCores,
-            onToggle = { idx ->
-                pendingCores = if (idx in pendingCores) pendingCores - idx else pendingCores + idx
-            },
-            onSelectBig = { pendingCores = bigCoreIndexes() },
-            onClear = { pendingCores = emptySet() },
-            onDismiss = { showBindCores = false },
-            onConfirm = {
-                viewModel.setBindCores(pendingCores.sorted().joinToString(","))
-                showBindCores = false
-            },
-        )
-    }
-
     if (showHelp) {
         QemuHelpDialog(onDismiss = { showHelp = false })
     }
 }
 
-/** One entry of the device CPU topology (index, relative capacity, max clock in kHz). */
-private data class CpuCore(val index: Int, val capacity: Int, val maxKhz: Int)
-
-private fun readCpuTopology(): List<CpuCore> {
-    val dir = java.io.File("/sys/devices/system/cpu")
-    return (dir.listFiles() ?: emptyArray())
-        .filter { it.name.matches(Regex("cpu\\d+")) }
-        .mapNotNull { f ->
-            val idx = f.name.removePrefix("cpu").toIntOrNull() ?: return@mapNotNull null
-            val cap = runCatching { java.io.File(f, "cpu_capacity").readText().trim().toInt() }
-                .getOrNull() ?: 0
-            // Not every kernel exposes cpufreq for every core; 0 means "unknown"
-            // and the dialog then shows capacity only.
-            val khz = runCatching {
-                java.io.File(f, "cpufreq/cpuinfo_max_freq").readText().trim().toInt()
-            }.getOrNull() ?: 0
-            CpuCore(idx, cap, khz)
-        }
-        .sortedBy { it.index }
-}
-
-/** Highest-capacity cluster; empty on a homogeneous topology (pinning would be a no-op). */
-private fun bigCoreIndexes(): Set<Int> {
-    val cpus = readCpuTopology()
-    if (cpus.isEmpty()) return emptySet()
-    val max = cpus.maxOf { it.capacity }
-    val big = cpus.filter { it.capacity == max }.map { it.index }.toSet()
-    return if (big.size == cpus.size) emptySet() else big
-}
-
-@Composable
-private fun BindCoresDialog(
-    selected: Set<Int>,
-    onToggle: (Int) -> Unit,
-    onSelectBig: () -> Unit,
-    onClear: () -> Unit,
-    onDismiss: () -> Unit,
-    onConfirm: () -> Unit,
-) {
-    val cpus = remember { readCpuTopology() }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.qemu_bind_cores)) },
-        text = {
-            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-                Text(
-                    stringResource(R.string.qemu_bind_cores_hint),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.height(8.dp))
-                cpus.forEach { cpu ->
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onToggle(cpu.index) }
-                            .padding(vertical = 2.dp),
-                    ) {
-                        Checkbox(
-                            checked = cpu.index in selected,
-                            onCheckedChange = { onToggle(cpu.index) },
-                        )
-                        Text(
-                            if (cpu.maxKhz > 0) {
-                                val ghz = String.format(java.util.Locale.US, "%.1f", cpu.maxKhz / 1_000_000f)
-                                stringResource(R.string.qemu_bind_cores_row, cpu.index, ghz, cpu.capacity)
-                            } else {
-                                stringResource(R.string.qemu_bind_cores_row_nofreq, cpu.index, cpu.capacity)
-                            },
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onConfirm) { Text(stringResource(R.string.ok)) }
-        },
-        dismissButton = {
-            Row {
-                TextButton(onClick = onSelectBig) { Text(stringResource(R.string.qemu_bind_cores_big)) }
-                TextButton(onClick = onClear) { Text(stringResource(R.string.qemu_bind_cores_none)) }
-            }
-        },
-    )
-}
+private val QemuCpuPerformance.label: Int
+    get() = when (this) {
+        QemuCpuPerformance.POWER_SAVER -> R.string.qemu_cpu_performance_saver
+        QemuCpuPerformance.BALANCED -> R.string.qemu_cpu_performance_balanced
+        QemuCpuPerformance.HIGH -> R.string.qemu_cpu_performance_high
+        QemuCpuPerformance.EXTREME -> R.string.qemu_cpu_performance_extreme
+    }
 
 private enum class EditingField {
-    CpuModel, MachineType, DiskInterface, SecondDiskInterface, IsoInterface, DiskCache, DiskAio,
+    CpuModel, MachineType, DiskInterface, SecondDiskInterface, IsoInterface, DiskCache, DiskAio, RamCacheMode, RamCacheMb, NvmeIoThreads, IoWorkers,
     DiskDiscard, DiskDetectZeroes, NicModel, VgaModel, GpuMode,
-    UsbController, Accelerator, TcgThread, TbSize, Dns, SoundCard,
+    UsbController, Accelerator, CpuPerformance, TcgThread, TbSize, HengeJitMb, Dns, SoundCard,
 }
 
 /** One help entry: an existing section/option label (title) + a body resource
@@ -654,6 +658,7 @@ private val qemuHelpEntries = listOf(
     QemuHelpEntry(R.string.qemu_iso_interface, R.string.qemu_help_iso_interface),
     QemuHelpEntry(R.string.qemu_disk_cache, R.string.qemu_help_disk_cache),
     QemuHelpEntry(R.string.qemu_disk_aio, R.string.qemu_help_disk_aio),
+    QemuHelpEntry(R.string.qemu_nvme_io_threads, R.string.qemu_help_nvme_io_threads),
     QemuHelpEntry(R.string.qemu_disk_discard, R.string.qemu_help_disk_discard),
     QemuHelpEntry(R.string.qemu_disk_detect_zeroes, R.string.qemu_help_disk_detect_zeroes),
     QemuHelpEntry(R.string.qemu_io_poll, R.string.qemu_help_io_poll),
@@ -667,6 +672,7 @@ private val qemuHelpEntries = listOf(
     QemuHelpEntry(R.string.qemu_accel, R.string.qemu_help_accel),
     QemuHelpEntry(R.string.qemu_tcg_thread, R.string.qemu_help_tcg_thread),
     QemuHelpEntry(R.string.qemu_tb_size, R.string.qemu_help_tb_size),
+    QemuHelpEntry(R.string.qemu_henge_jit_mb, R.string.qemu_help_henge_jit_mb),
     QemuHelpEntry(R.string.qemu_bind_cores, R.string.qemu_help_bind_cores),
 )
 
@@ -725,11 +731,12 @@ private fun ToggleRow(
     label: String,
     checked: Boolean,
     onChange: (Boolean) -> Unit,
+    enabled: Boolean = true,
 ) {
     PodroidListRow(
         label = label,
         rightSlot = {
-            PodroidSwitch(checked = checked, onCheckedChange = onChange)
+            PodroidSwitch(checked = checked, onCheckedChange = onChange, enabled = enabled)
         },
     )
 }
@@ -758,6 +765,17 @@ private fun isoInterfaceLabel(v: String): String = when (v) {
     else -> v
 }
 
+@Composable
+private fun ioWorkersLabel(workers: Int): String =
+    when (val count = workers.coerceIn(QemuEngine.IO_WORKER_OPTIONS)) {
+        0 -> stringResource(R.string.auto)
+        else -> count.toString()
+    }
+
+@Composable
+private fun nvmeIoThreadsLabel(count: Int): String =
+    if (count == 0) stringResource(R.string.off) else count.toString()
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun OptionDialog(
@@ -781,6 +799,10 @@ private fun OptionDialog(
             EditingField.IsoInterface -> R.string.qemu_iso_interface
             EditingField.DiskCache -> R.string.qemu_disk_cache
             EditingField.DiskAio -> R.string.qemu_disk_aio
+            EditingField.RamCacheMode -> R.string.qemu_ram_cache_mode
+            EditingField.RamCacheMb -> R.string.qemu_ram_cache_size
+            EditingField.NvmeIoThreads -> R.string.qemu_nvme_io_threads
+            EditingField.IoWorkers -> R.string.qemu_io_workers
             EditingField.DiskDiscard -> R.string.qemu_disk_discard
             EditingField.DiskDetectZeroes -> R.string.qemu_disk_detect_zeroes
             EditingField.NicModel -> R.string.qemu_nic_model
@@ -788,8 +810,10 @@ private fun OptionDialog(
             EditingField.GpuMode -> R.string.qemu_display_device
             EditingField.UsbController -> R.string.qemu_usb_controller
             EditingField.Accelerator -> R.string.qemu_accel
+            EditingField.CpuPerformance -> R.string.qemu_cpu_performance
             EditingField.TcgThread -> R.string.qemu_tcg_thread
             EditingField.TbSize -> R.string.qemu_tb_size
+            EditingField.HengeJitMb -> R.string.qemu_henge_jit_mb
             EditingField.Dns -> R.string.qemu_dns
             EditingField.SoundCard -> R.string.qemu_sound_card
             else -> R.string.qemu_settings_title
@@ -937,6 +961,20 @@ private fun OptionDialog(
             "writethrough" to "writethrough",
             "unsafe" to "unsafe",
         )
+        EditingField.RamCacheMode -> listOf(
+            "off" to stringResource(R.string.qemu_ram_cache_off),
+            "safe" to stringResource(R.string.qemu_ram_cache_safe),
+            "balanced" to stringResource(R.string.qemu_ram_cache_balanced),
+            "high" to stringResource(R.string.qemu_ram_cache_high),
+        )
+        EditingField.RamCacheMb -> listOf(
+            "0" to stringResource(R.string.qemu_ram_cache_auto),
+            "256" to "256MB",
+            "512" to "512MB",
+            "1024" to "1GB",
+            "2048" to "2GB",
+            "4096" to "4GB",
+        )
         // native needs libaio compiled into QEMU; hide it when the bundled binary
         // lacks it (the engine degrades to threads in that case).
         EditingField.DiskAio -> if (nativeAioSupported) listOf(
@@ -945,6 +983,10 @@ private fun OptionDialog(
         ) else listOf(
             "threads" to "threads",
         )
+        EditingField.IoWorkers -> QemuEngine.IO_WORKER_OPTIONS.map { it.toString() to ioWorkersLabel(it) }
+        EditingField.NvmeIoThreads -> HengeDebugConfig.NVME_IO_THREAD_COUNTS.map {
+            it.toString() to nvmeIoThreadsLabel(it)
+        }
         EditingField.DiskDiscard -> listOf(
             "unmap" to "unmap",
             "ignore" to "ignore",
@@ -988,7 +1030,9 @@ private fun OptionDialog(
             "virtio-gpu" to "virtio-gpu",
             "ramfb+virtio-gpu" to "ramfb + virtio-gpu",
             "none" to "none (no display)",
-        )
+        ) + if (NeptuneGpuLab.available(vmArch, vmMode)) {
+            listOf(NeptuneGpuLab.MODE to stringResource(R.string.qemu_gpu_neptune_lab))
+        } else emptyList()
         EditingField.UsbController -> listOf(
             "qemu-xhci" to "qemu-xhci",
             "nec-usb-xhci" to "nec-usb-xhci",
@@ -1011,12 +1055,23 @@ private fun OptionDialog(
         ) else listOf(
             "tcg" to stringResource(R.string.qemu_accel_tcg),
         )
+        EditingField.CpuPerformance -> QemuCpuPerformance.entries.map { mode ->
+            mode.setting to stringResource(mode.label)
+        }
         EditingField.TcgThread -> listOf(
             "multi" to "multi",
             "single" to "single",
         )
         EditingField.TbSize -> listOf(
             "0" to "auto",
+            "128" to "128MB",
+            "256" to "256MB",
+            "512" to "512MB",
+            "1024" to "1GB",
+        )
+        EditingField.HengeJitMb -> listOf(
+            "0" to stringResource(R.string.qemu_henge_jit_auto),
+            "64" to "64MB",
             "128" to "128MB",
             "256" to "256MB",
             "512" to "512MB",

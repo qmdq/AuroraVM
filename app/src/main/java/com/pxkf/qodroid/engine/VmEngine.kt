@@ -342,6 +342,10 @@ data class VmConfig(
     val isoInterface: String = "auto",
     val diskCache: String = "writeback",
     val diskAio: String = "threads",
+    /** Aurora QEMU RAM cache filter mode: off|safe|balanced|high. */
+    val ramCacheMode: String = "balanced",
+    /** RAM cache capacity in MiB. 0 means automatic sizing from host memory. */
+    val ramCacheMb: Int = 1024,
     val diskDiscard: String = "unmap",
     val diskDetectZeroes: String = "unmap",
     /** Optional second data disk. Empty = not attached. Never given a
@@ -368,6 +372,8 @@ data class VmConfig(
     val qemuAccel: String = "tcg",
     /** HengE counter interval in seconds; 0 keeps engine counters off. */
     val hengeStatsSeconds: Int = 0,
+    /** HengE JIT arena in MB; 0 = the engine's 256 MB default. */
+    val hengeJitMb: Int = 0,
     val highmem: Boolean = true,
     /** Share Downloads through virtiofs (vhost-user-fs) instead of virtio-9p. */
     val virtioFsEnabled: Boolean = false,
@@ -385,8 +391,12 @@ data class VmConfig(
     /** Busy-poll the disk iothread briefly after each I/O (QEMU poll-max-ns)
      *  to cut low-queue-depth random-I/O latency. Costs CPU/heat; default off. */
     val ioPollEnabled: Boolean = false,
-    /** Comma list of CPU indexes to pin QEMU (and its vCPU threads) to
-     *  ("6,7"); empty = no pinning. Passed to the launcher as
-     *  PODROID_BIG_CORES, which calls sched_setaffinity() before exec. */
+    /** Maximum file workers per QEMU AioContext. Zero keeps the QEMU default. */
+    val ioWorkers: Int = 0,
+    /** Deprecated compatibility field. Henge now automatically selects the
+     *  highest-frequency cores and reserves at least two online cores for
+     *  QEMU/device/interrupt work; this value is no longer user-editable. */
     val bindCores: String = "",
+    /** An explicit 0 disables dedicated NVMe I/O threads. Null keeps the engine default. */
+    val nvmeIoThreads: Int? = null,
 )

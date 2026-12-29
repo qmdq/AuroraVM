@@ -46,36 +46,63 @@
 #include <errno.h>
 #include <string.h>
 
-/* Parse PODROID_BIG_CORES ("6,7") and pin ourselves to those CPUs before
- * exec'ing QEMU, so the VM (and its vCPU threads, which inherit the affinity)
- * run only on the performance cluster. Setting one's own affinity is a plain
- * Linux syscall, no privilege required. Best-effort: failure is non-fatal
- * (QEMU just stays unpinned). */
-static void bind_big_cores(void) {
-    const char *cores = getenv("PODROID_BIG_CORES");
-    if (cores == NULL || cores[0] == '\0') return;
-    cpu_set_t set;
+/* Parse a comma-separated CPU list and pin the launcher before exec'ing QEMU.
+ * PODROID_AUX_CORES is the heterogeneous mode: QEMU's main loop and helper
+ * threads inherit this mask, while Henge vCPU threads override it after they
+ * start. PODROID_BIG_CORES remains the legacy fallback for old callers. */
+static void bind_aux_cores(void) {
+    const char *cores = getenv("PODROID_AUX_CORES");
+    const int split = cores != NULL && cores[0] != '\0';
+    if (!split) {
+        cores = getenv("PODROID_BIG_CORES");
+    }
+    if (cores == NULL || cores[0] == '\0') {
+        return;
+    }
+    cpu_set_t allowed, set;
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
+        fprintf(stderr, "podroid-launcher: cannot read CPU affinity: %s\n", strerror(errno));
+        return;
+    }
     CPU_ZERO(&set);
-    int any = 0;
     const char *p = cores;
-    while (*p) {
-        if (*p >= '0' && *p <= '9') {
-            int c = 0;
-            while (*p >= '0' && *p <= '9') {
-                c = c * 10 + (*p - '0');
-                p++;
-            }
-            if (c >= 0 && c < CPU_SETSIZE) {
-                CPU_SET(c, &set);
-                any = 1;
-            }
-        } else {
-            p++;
+    for (;;) {
+        char *end;
+        long cpu = strtol(p, &end, 10);
+        if (p == end || cpu < 0 || cpu >= CPU_SETSIZE || (*end && *end != ',')) {
+            fprintf(stderr, "podroid-launcher: invalid CPU affinity list\n");
+            return;
+        }
+        if (CPU_ISSET((int)cpu, &allowed)) {
+            CPU_SET((int)cpu, &set);
+        }
+        if (!*end) {
+            break;
+        }
+        p = end + 1;
+    }
+    if (CPU_COUNT(&set) < (split ? 2 : 1)) {
+        fprintf(stderr, "podroid-launcher: insufficient allowed auxiliary CPUs for %s\n", cores);
+        return;
+    }
+    if (sched_setaffinity(0, sizeof(set), &set) != 0) {
+        fprintf(stderr, "podroid-launcher: auxiliary sched_setaffinity failed: %s\n", strerror(errno));
+        return;
+    }
+    cpu_set_t effective;
+    if (sched_getaffinity(0, sizeof(effective), &effective) != 0) {
+        fprintf(stderr, "podroid-launcher: cannot confirm auxiliary affinity: %s\n", strerror(errno));
+        return;
+    }
+    char mask[CPU_SETSIZE * 5];
+    size_t len = 0;
+    for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
+        if (CPU_ISSET(cpu, &effective)) {
+            len += (size_t)snprintf(mask + len, sizeof(mask) - len, "%s%d", len ? "," : "", cpu);
         }
     }
-    if (any && sched_setaffinity(0, sizeof(set), &set) != 0) {
-        fprintf(stderr, "podroid-launcher: sched_setaffinity failed: %s\n", strerror(errno));
-    }
+    fprintf(stderr, "podroid-launcher: auxiliary CPUs effective=%s requested=%s\n",
+            len ? mask : "<empty>", cores);
 }
 
 int main(int argc, char *argv[]) {
@@ -107,8 +134,8 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    /* Pin to the big cores if the engine asked (see QemuEngine.bindBigCore). */
-    bind_big_cores();
+    /* In split mode this is the small/auxiliary group. */
+    bind_aux_cores();
 
     /* exec the real QEMU. */
     execv(argv[1], &argv[1]);

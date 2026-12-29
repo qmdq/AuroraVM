@@ -10,6 +10,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -116,7 +117,22 @@ static int validate_mmu(HvMachine *m, HvCpu *cpu, uint64_t *data) {
     cpu->ttbr0_el1=PT;cpu->tcr_el1=25;cpu->mair_el1=0xff;cpu->sctlr_el1|=1;
     cpu->vbar_el1=VBAR;m->stop_pc2=VBAR+0x200;hv_tlb_flush(cpu);
     uint64_t x;
+#ifdef HV_DISPATCH_LOOKUP_STATS
+    int saved_stats = m->stats_interval;
+    m->stats_interval = 3600;
+    uint64_t cold_misses = cpu->pc_state->tb_lookup_misses;
+#endif
     if(!run_load(cpu,VA+8,&x)||x!=data[1]) return 21;
+#ifdef HV_DISPATCH_LOOKUP_STATS
+    uint64_t warm_hits = cpu->pc_state->tb_lookup_hits;
+    if (!run_load(cpu, VA + 8, &x) || x != data[1] ||
+        cpu->pc_state->tb_lookup_hits - warm_hits != (unsigned)m->tb_lookup_stats ||
+        cpu->pc_state->tb_lookup_misses - cold_misses != (unsigned)m->tb_lookup_stats) {
+        fprintf(stderr, "dispatcher TB lookup cold/warm accounting failed\n");
+        return 34;
+    }
+    m->stats_interval = saved_stats;
+#endif
     /* Map the same VA to a different physical page. Use real TLBI helper. */
     l3[VA/4096]=(DATA+4096)|attr;hv_tlb_flush_va(cpu,VA);
     if(!run_load(cpu,VA+8,&x)||x!=data[513]) return 22;
@@ -231,9 +247,142 @@ static int validate_kicks(HvMachine *m, HvCpu *cpu) {
     printf("{\"mode\":\"kicks\",\"correct\":true,\"split\":true,\"posted\":2000,\"ticks\":%"PRIu64",\"rounds\":%"PRIu64"}\n",ticks,rounds);
     return 0;
 }
+static int publish_test(uint64_t n) {
+    HvJitRegion region;
+    if (!n || hv_jit_region_open(&region, 65536)) return 41;
+    uint32_t *code = region.base + 15;
+    uint32_t ret = 0xd65f03c0;
+    hv_jit_write(&region, code + 1, &ret, 4);
+    hv_jit_finish(&region, code + 1, 1);
+    for (unsigned words = 1; words <= 64; words *= 8) {
+        uint64_t start = now_ns();
+        for (uint64_t k = 0; k < n; k++) {
+            uint32_t mov = 0x52800000u | ((k & 65535) << 5);
+            hv_jit_write(&region, code, &mov, 4);
+            hv_jit_finish(&region, code, words);
+            if (((unsigned (*)(void))code)() != (k & 65535)) return 42;
+        }
+        printf("words=%u ns/op=%.2f\n", words, (double)(now_ns() - start) / n);
+    }
+    hv_jit_region_close(&region);
+    return 0;
+}
+
+typedef struct {
+    pthread_barrier_t phase;
+    uint32_t *rx;
+    uint64_t rounds;
+    bool correct;
+} PublishAcrossThreads;
+
+static void *execute_published(void *opaque) {
+    PublishAcrossThreads *test = opaque;
+    for (uint64_t k = 0; k < test->rounds; k++) {
+        pthread_barrier_wait(&test->phase);
+        /* The executing thread needs its own context synchronization. */
+        __asm__ volatile("isb" ::: "memory");
+        if (((unsigned (*)(void))test->rx)() != (k & 65535)) test->correct = false;
+        pthread_barrier_wait(&test->phase);
+    }
+    return NULL;
+}
+
+static int publish_thread_test(uint64_t n) {
+    HvJitRegion region;
+    if (!n || hv_jit_region_open(&region, 65536)) return 45;
+    PublishAcrossThreads test = { .rx = region.base + 15, .rounds = n, .correct = true };
+    uint32_t ret = 0xd65f03c0;
+    hv_jit_write(&region, test.rx + 1, &ret, 4);
+    hv_jit_finish(&region, test.rx + 1, 1);
+    if (pthread_barrier_init(&test.phase, NULL, 2)) {
+        hv_jit_region_close(&region);
+        return 46;
+    }
+    pthread_t reader;
+    if (pthread_create(&reader, NULL, execute_published, &test)) {
+        pthread_barrier_destroy(&test.phase);
+        hv_jit_region_close(&region);
+        return 47;
+    }
+    for (uint64_t k = 0; k < n; k++) {
+        uint32_t mov = 0x52800000u | ((k & 65535) << 5);
+        hv_jit_write(&region, test.rx, &mov, 4);
+        hv_jit_finish(&region, test.rx, 2);
+        pthread_barrier_wait(&test.phase);
+        pthread_barrier_wait(&test.phase);
+    }
+    if (pthread_join(reader, NULL)) return 48;
+    pthread_barrier_destroy(&test.phase);
+    hv_jit_region_close(&region);
+    printf("{\"mode\":\"publish-threads\",\"rounds\":%" PRIu64 ",\"correct\":%s}\n",
+           n, test.correct ? "true" : "false");
+    return test.correct ? 0 : 49;
+}
+
+extern void bench_xjump(HvCpu *, uint64_t *, uint64_t, uint64_t *, uint64_t, uint64_t);
+extern int hv_cpu_wait(HvCpu *, int64_t);
+
+static int desktop_test(HvMachine *m, HvCpu *cpu, const char *mode, uint64_t n) {
+    uint64_t start;
+    if (!strcmp(mode, "walk")) {
+        enum { PT = 0x400000 };
+        uint64_t *pt = mmap(NULL, 131072, PROT_READ|PROT_WRITE,
+                            MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+        if (pt == MAP_FAILED || hv_machine_add_ram(m, PT, 131072, pt, 0)) return 41;
+        for (int i = 0; i < 3; i++) pt[512*i] = (PT + 4096*(i+1)) | 3;
+        for (int i = 0; i < 512; i++) pt[1536+i] = DATA | 0x443;
+        cpu->ttbr0_el1 = PT;
+        cpu->tcr_el1 = 16;
+        cpu->mair_el1 = 255;
+        cpu->sctlr_el1 |= 1;
+        HvWalk w;
+        start = now_ns();
+        for (uint64_t i = 0; i < n; i++) {
+            hv_mmu_walk(cpu, (i & 511) << 12, HV_ACC_READ, 0, &w);
+            if (w.fsc || w.pa != DATA || !w.r) return 42;
+        }
+        uint64_t elapsed = now_ns() - start;
+        pt[512] = 0x800003;
+        hv_mmu_walk(cpu, 0, HV_ACC_READ, 0, &w);
+        if (!w.s1ptw || w.fsc != 0x16) return 43;
+        printf("walk ns/op=%.3f\n", (double)elapsed/n);
+        return 0;
+    }
+    if (!strcmp(mode, "wake")) {
+        start = now_ns();
+        for (uint64_t i = 0; i < n; i++) hv_cpu_wake(cpu);
+        uint64_t elapsed = now_ns() - start;
+        if (!hv_cpu_wait(cpu, 1000000) || hv_cpu_wait(cpu, 10000)) return 44;
+        printf("wake ns/op=%.3f\n", (double)elapsed/n);
+        return 0;
+    }
+    for (int f = 0; f <= 3; f += 3) {
+        uint64_t site[] = { f, CODE };
+        uint64_t tag = CODE ^ cpu->ijc_salt[f & 1];
+        uint64_t *set = (uint64_t *)cpu->ijc_tab[f] + 2 * hv_ijc_index(tag);
+        for (int way = 0; way < 2; way++) {
+            set[0] = ~tag;
+            set[2*way] = tag;
+            start = now_ns();
+            uint64_t thunk = cpu->xjump_thunk;
+#ifdef HV_CPU_XJUMP_USER
+            if (!f) thunk = cpu->xjump_user;
+#endif
+            bench_xjump(cpu, site, n, set + 2*way, 0, thunk);
+            printf("ijc%d.%d ns/op=%.3f\n", f, way, (double)(now_ns()-start)/n);
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc>1 ? argv[1] : "compute";
     uint64_t n = argc>2 ? strtoull(argv[2],NULL,10) : 1000000;
+    if (!strcmp(mode, "publish")) return publish_test(n);
+    if (!strcmp(mode, "publish-threads")) return publish_thread_test(n);
+    int desktop = !strcmp(mode,"ijc") || !strcmp(mode,"walk") || !strcmp(mode,"wake");
+    const char *scenario = mode;
+    if (desktop) mode = "compute";
     int kicks=!strcmp(mode,"kicks");
     int counter=!strcmp(mode,"counter");
     int tpidr=!strcmp(mode,"tpidr");
@@ -277,9 +426,18 @@ int main(int argc, char **argv) {
     /* Neither variant may allocate an RWX mapping. */
     setenv("HV_JIT_SPLIT","1",1);
     unsetenv("HV_FM_WIN"); /* never bypass the validated TLB even if inherited */
-    if (hv_machine_init(m,16*1024*1024) || !m->jit.rw_diff ||
+    size_t jit_mb = 16;
+    const char *jit_size = getenv("HV_BENCH_JIT_MB");
+    if (jit_size) {
+        char *end;
+        unsigned long parsed = strtoul(jit_size, &end, 10);
+        if (!*jit_size || *end || parsed < 16 || parsed > 1024) return 2;
+        jit_mb = parsed;
+    }
+    if (hv_machine_init(m, jit_mb * 1024 * 1024) || !m->jit.rw_diff ||
         hv_machine_add_ram(m,CODE,4096,code,0) || hv_machine_add_ram(m,DATA,data_bytes,data,0)) return 4;
     hv_cpu_reset_index(cpu,m,0);
+    if (desktop) return desktop_test(m, cpu, scenario, n);
     if(vec) {
         /* Test unaligned vector data in Normal memory. MMU-off Device faults
            are tested separately by the full-system smoke.S exception handler. */

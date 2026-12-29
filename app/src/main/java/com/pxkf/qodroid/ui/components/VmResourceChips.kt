@@ -12,6 +12,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -19,6 +20,7 @@ import androidx.compose.ui.unit.dp
 import com.pxkf.qodroid.R
 import com.pxkf.qodroid.ui.theme.PodroidTokens
 import com.pxkf.qodroid.util.DeviceResourcePolicy
+import com.pxkf.qodroid.util.QemuCpuTopology
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -75,10 +77,18 @@ fun VmCpuChips(
     onChange: (Int) -> Unit,
     enabled: Boolean = true,
     showDivider: Boolean = true,
+    lowPowerMode: Boolean = false,
+    reserveCores: Boolean = true,
 ) {
+    val maxCpus = remember(lowPowerMode, reserveCores) {
+        QemuCpuTopology.deviceMaxVcpus(lowPowerMode, reserveCores = reserveCores)
+    }
+    val selected = currentCpus.coerceIn(1, maxCpus)
+    val options = (DeviceResourcePolicy.CPU_OPTIONS.filter { it < maxCpus } + selected + maxCpus)
+        .distinct().sorted()
     Column(modifier = Modifier.padding(bottom = PodroidTokens.Spacing.SM)) {
         Text(
-            "${stringResource(R.string.cpu_cores)}  ·  $currentCpus",
+            stringResource(R.string.cpu_cores_current_max, selected, maxCpus),
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurface,
             modifier = Modifier.padding(
@@ -91,9 +101,9 @@ fun VmCpuChips(
             horizontalArrangement = Arrangement.spacedBy(PodroidTokens.Spacing.SM),
             verticalArrangement = Arrangement.spacedBy(PodroidTokens.Spacing.SM),
         ) {
-            DeviceResourcePolicy.CPU_OPTIONS.forEach { n ->
+            options.forEach { n ->
                 FilterChip(
-                    selected = n == currentCpus,
+                    selected = n == selected,
                     enabled = enabled,
                     onClick = { onChange(n) },
                     label = { Text("$n") },
@@ -102,14 +112,6 @@ fun VmCpuChips(
                 )
             }
         }
-        // The high chips read as "more power" and are the opposite under emulation,
-        // so say so where the choice is made rather than leaving it to be discovered.
-        Text(
-            text = stringResource(R.string.cpu_cores_hint),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(top = PodroidTokens.Spacing.SM),
-        )
         if (showDivider) {
             HorizontalDivider(
                 color = MaterialTheme.colorScheme.outline,

@@ -23,6 +23,7 @@ import com.pxkf.qodroid.data.repository.SettingsRepository
 import com.pxkf.qodroid.di.ApplicationScope
 import com.pxkf.qodroid.engine.EngineHolder
 import com.pxkf.qodroid.engine.EngineSelection
+import com.pxkf.qodroid.engine.VmArch
 import com.pxkf.qodroid.engine.VmMode
 import com.pxkf.qodroid.engine.VmState
 import com.pxkf.qodroid.engine.VncStatus
@@ -38,6 +39,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -351,6 +353,10 @@ class SettingsViewModel @Inject constructor(
             settingsRepository.setStorageSizeGb(value)
         }
     }
+
+    val isArmGuest = settingsRepository.vmArch
+        .map { it == VmArch.ARM64 }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, true)
 
     fun setVmCpus(value: Int) {
         viewModelScope.launch {

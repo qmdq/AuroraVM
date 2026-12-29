@@ -19,11 +19,16 @@ def ready(frame):
 
 def png(frame):
     """Lossless file-format conversion for the full, unmodified QMP capture."""
+    magic, dimensions, maximum, body = frame.split(b"\n", 3)
+    width, height = map(int, dimensions.split())
+    stride = width * 3
+    if magic != b"P6" or maximum != b"255" or +            width <= 0 or height <= 0 or len(body) != stride * height:
+        raise ValueError("Invalid QMP RGB framebuffer")
+
     def chunk(key, data):
         return struct.pack(">I",len(data))+key+data+struct.pack(">I",zlib.crc32(key+data))
-    body=frame[len(HEADER):]
-    lines=b"".join(b"\0"+body[n:n+3840] for n in range(0,len(body),3840))
-    return (b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",1280,720,8,2,0,0,0))+
+    lines = b"".join(b"\0" + body[n:n + stride] for n in range(0, len(body), stride))
+    return (b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",width,height,8,2,0,0,0))+
             chunk(b"IDAT",zlib.compress(lines))+chunk(b"IEND",b""))
 
 def analyze(folder):

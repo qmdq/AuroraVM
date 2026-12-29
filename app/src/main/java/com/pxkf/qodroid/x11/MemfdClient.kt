@@ -34,7 +34,12 @@ import java.util.concurrent.atomic.AtomicBoolean
  * costs a small blit instead of a full-surface copy.
  */
 class MemfdFrame(
-    val pixels: IntArray,
+    // pixels is null in raw-AHB mode. sourceBytes then contains the QEMU
+    // PIXMAN_x8r8g8b8 rows byte-for-byte (memory order B,G,R,X) for a direct
+    // copy into an AHardwareBuffer without any Java-side pixel conversion.
+    val pixels: IntArray?,
+    val sourceBytes: ByteArray?,
+    val sourceStride: Int,
     val x: Int,
     val y: Int,
     val w: Int,
@@ -53,6 +58,7 @@ class MemfdClient(
     private val port: Int,
     private val onFrame: (MemfdFrame) -> Unit,
     private val onError: (IOException) -> Unit = {},
+    private val rawBytes: Boolean = false,
 ) {
     private val running = AtomicBoolean(false)
     @Volatile private var server: ServerSocket? = null
@@ -153,13 +159,17 @@ class MemfdClient(
             val byteCount = count * 4
             if (byteBuf.size < byteCount) byteBuf = ByteArray(byteCount)
             din.readFully(byteBuf, 0, byteCount)
-            if (pixels.size != count) pixels = IntArray(count)
-            // x8r8g8b8 bytes -> ARGB ints via a little-endian view (no per-pixel math).
-            ByteBuffer.wrap(byteBuf, 0, byteCount)
-                .order(ByteOrder.LITTLE_ENDIAN)
-                .asIntBuffer()
-                .get(pixels, 0, count)
-            onFrame(MemfdFrame(pixels, rx, ry, rw, rh, fw, fh))
+            if (rawBytes) {
+                onFrame(MemfdFrame(null, byteBuf, rw * 4, rx, ry, rw, rh, fw, fh))
+            } else {
+                if (pixels.size != count) pixels = IntArray(count)
+                // x8r8g8b8 bytes -> ARGB ints via a little-endian view (no per-pixel math).
+                ByteBuffer.wrap(byteBuf, 0, byteCount)
+                    .order(ByteOrder.LITTLE_ENDIAN)
+                    .asIntBuffer()
+                    .get(pixels, 0, count)
+                onFrame(MemfdFrame(pixels, null, rw * 4, rx, ry, rw, rh, fw, fh))
+            }
         }
     }
 

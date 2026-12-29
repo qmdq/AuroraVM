@@ -31,13 +31,18 @@ def build(name, max_patch):
         recipe.apply(work, b"".join(
             chunk for chunk in re.split(rb"(?m)(?=^--- a/)", bridge)
             if chunk.startswith((b"--- a/accel/henge/", b"--- a/include/system/henge-"))))
-        for path in sorted(recipe.OVERLAY.glob("*.patch")):
+        for path in sorted(recipe.OVERLAY.glob("[0-9][0-9][0-9][0-9]-*.patch")):
             # 0011/0018/0022/0028/0029/0030/0031 touch QEMU-side files
             # (NVMe, GIC, block layer) that the engine-only bench tree has not.
             if (path.name.startswith(("0011-", "0018-", "0022-", "0028-", "0029-", "0030-", "0031-"))
                     or int(path.name[:4]) > max_patch):
                 continue
-            recipe.apply(work, path.read_bytes().replace(b"\r\n", b"\n"))
+            data = path.read_bytes().replace(b"\r\n", b"\n")
+            if int(path.name[:4]) > 33:
+                data = b"".join(chunk for chunk in re.split(rb"(?m)(?=^--- a/)", data)
+                                if chunk.startswith(b"--- a/accel/henge/engine/"))
+            if data:
+                recipe.apply(work, data)
 
         engine = work / "accel/henge/engine"
         sources = sorted((engine / "core").glob("*.c")) + [

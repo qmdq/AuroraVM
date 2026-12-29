@@ -16,10 +16,13 @@ p.add_argument("--cores", type=int, default=2)
 p.add_argument("--interval", type=int, default=8)
 p.add_argument("--tcg", action="store_true")
 p.add_argument("--stats",action="store_true",help="Enable henge,stats=1 so the engine prints its counters")
+p.add_argument("--jit-pair-sync", choices=("0", "1", "2"), help="Select the HengE JIT publication experiment")
 p.add_argument("--require-ready",action="store_true",help="Stop when the WinPE marker appears, fail on timeout")
 a = p.parse_args()
 if min(a.seconds,a.cores,a.ram,a.interval)<1:
     p.error("Time, CPU count and RAM must be positive")
+if a.tcg and a.jit_pair_sync is not None:
+    p.error("--jit-pair-sync requires HengE")
 if not a.media.startswith(("/sdcard/Download/", "/data/local/tmp/")) or "," in a.media:
     p.error("Expected an absolute test media path without commas")
 iso = a.media.lower().endswith(".iso")
@@ -62,7 +65,10 @@ cmd=["./qemu","-no-user-config","-nodefaults","-M","virt,gic-version=3,its=off,v
      "-device","qemu-xhci,id=mediausb","-device","usb-storage,drive=boot,bus=mediausb.0,bootindex=1",
      "-qmp","stdio","-serial","file:serial.log"]
 start=time.monotonic()
-proc=subprocess.Popen([*adb,"shell","-T",f"cd {folder} && HV_JIT_SPLIT=1 timeout -k 3 {a.seconds+40} "+shlex.join(cmd)],
+env = ["HV_JIT_SPLIT=1"]
+if a.jit_pair_sync is not None:
+    env.append("HV_JIT_PAIR_SYNC=" + a.jit_pair_sync)
+proc=subprocess.Popen([*adb,"shell","-T",f"cd {folder} && {' '.join(env)} timeout -k 3 {a.seconds+40} "+shlex.join(cmd)],
                       stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
 messages=queue.Queue()
 def reader():
@@ -109,6 +115,7 @@ try:
                 matched=True
                 result={"previous_frame_s":last_frame,"ready_frame_s":elapsed,
                         "engine_sha256":digest,"media_sha256":media_hash,"frame_sha256":frame_hash,
+                        "jit_pair_sync":a.jit_pair_sync,
                         "ram_mb":a.ram,"cores":a.cores,"accel":"tcg" if a.tcg else "henge"}
                 (out/"ready.png").write_bytes(png(raw))
                 (out/"ready.json").write_text(json.dumps(result,indent=2))

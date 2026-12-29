@@ -26,6 +26,7 @@
 package com.pxkf.qodroid.engine
 
 import android.annotation.SuppressLint
+import android.app.ActivityManager
 import android.content.Context
 import android.util.Log
 import com.pxkf.qodroid.BuildConfig
@@ -33,6 +34,7 @@ import com.pxkf.qodroid.R
 import com.pxkf.qodroid.data.repository.PortForwardRule
 import com.pxkf.qodroid.data.repository.SettingsRepository
 import com.pxkf.qodroid.util.HostMetrics
+import com.pxkf.qodroid.util.QemuCpuTopology
 import com.pxkf.qodroid.x11.X11Constants
 import com.termux.terminal.TerminalSession
 import com.termux.terminal.TerminalSessionClient
@@ -115,7 +117,7 @@ class QemuEngine @Inject constructor(
 
     override fun emulatorRssMb(): Long? {
         val pid = livePid() ?: return null
-        return HostMetrics.processVmRssMb(pid)
+        return HostMetrics.processRssMb(pid)
     }
 
     override fun emulatorPid(): Int? = livePid()
@@ -419,7 +421,7 @@ class QemuEngine @Inject constructor(
         // first existing .so (both normally exist, so that always chose aarch64 and
         // a live x86_64 VM then failed the check -> was never adopted -> start()
         // forked a second QEMU over it, conflicting on host ports and sockets).
-        val matches = listOf(QEMU_AARCH64_NAME, QEMU_X86_64_NAME)
+        val matches = listOf(QEMU_AARCH64_NAME, QEMU_X86_64_NAME, NeptuneGpuLab.QEMU)
             .any { name -> qemuExecutable(name)?.exists() == true && processCmdlineMatches(raw, name) }
         if (!matches) {
             Log.w(TAG, "qemu.pid=$raw is alive but not our QEMU, ignoring")
@@ -743,9 +745,13 @@ class QemuEngine @Inject constructor(
             isoInterface = settingsRepository.getQemuIsoInterfaceSnapshot(),
             diskCache = settingsRepository.getQemuDiskCacheSnapshot(),
             diskAio = settingsRepository.getQemuDiskAioSnapshot(),
+            ramCacheMode = settingsRepository.getQemuRamCacheModeSnapshot(),
+            ramCacheMb = settingsRepository.getQemuRamCacheMbSnapshot(),
             diskDiscard = settingsRepository.getQemuDiskDiscardSnapshot(),
             diskDetectZeroes = settingsRepository.getQemuDiskDetectZeroesSnapshot(),
             ioPollEnabled = settingsRepository.getQemuIoPollSnapshot(),
+            ioWorkers = settingsRepository.getQemuIoWorkersSnapshot(),
+            nvmeIoThreads = settingsRepository.getQemuNvmeIoThreadsSnapshot(),
             nicModel = settingsRepository.getQemuNicModelSnapshot(),
             vgaModel = settingsRepository.getQemuVgaModelSnapshot(),
             usbController = settingsRepository.getQemuUsbControllerSnapshot(),
@@ -783,7 +789,12 @@ class QemuEngine @Inject constructor(
         if (tryAdoptExistingQemu()) return
 
         val isX86 = config.arch == VmArch.X86_64
-        val qemuName = if (isX86) QEMU_X86_64_NAME else QEMU_AARCH64_NAME
+        val neptune = NeptuneGpuLab.enabled(config.arch, config.vmMode, config.gpuMode)
+        val qemuName = when {
+            neptune -> NeptuneGpuLab.QEMU
+            isX86 -> QEMU_X86_64_NAME
+            else -> QEMU_AARCH64_NAME
+        }
         val qemuExe = qemuExecutable(qemuName) ?: run {
             failEarlyStart(context.getString(R.string.qemu_error_binary_not_found, qemuName))
             return
@@ -905,7 +916,31 @@ class QemuEngine @Inject constructor(
 
         var tpm: DesktopLabTpm? = null
         try {
-            val cmd = buildCommand(qemuExe, portForwards, config).toMutableList()
+            val armWindows = !isX86 && config.vmMode == VmMode.WINDOWS
+            val hostCores = QemuCpuTopology.availableCores()
+            val maxCpus = QemuCpuTopology.deviceMaxVcpus(
+                config.lowPowerMode, hostCores, reserveCores = !armWindows,
+            )
+            val effCpus = config.cpus.coerceIn(1, maxCpus)
+            val performance = if (armWindows) {
+                val saved = QemuCpuPerformance.fromSetting(settingsRepository.qemuCpuPerformance.first())
+                if (config.lowPowerMode) QemuCpuPerformance.POWER_SAVER else saved
+            } else {
+                null
+            }
+            val automaticCacheMb = performance?.let { mode ->
+                withContext(Dispatchers.IO) {
+                    val memory = context.getSystemService(ActivityManager::class.java)?.let { manager ->
+                        ActivityManager.MemoryInfo().also { manager.getMemoryInfo(it) }
+                    }
+                    mode.automaticCacheMb(
+                        memory?.takeUnless { it.lowMemory }?.availMem?.div(1024 * 1024),
+                        config.ramMb,
+                        memory?.threshold?.div(1024 * 1024) ?: 0L,
+                    )
+                }
+            }
+            val cmd = buildCommand(qemuExe, portForwards, config, effCpus, automaticCacheMb).toMutableList()
             val installDisk = File(context.filesDir, DesktopLabDisk.INSTALL).takeIf {
                 !isX86 && BuildConfig.DEBUG && context.packageName == DesktopLabDisk.PACKAGE_NAME &&
                     config.vmMode == VmMode.WINDOWS && config.customImagePath == it.absolutePath
@@ -922,7 +957,6 @@ class QemuEngine @Inject constructor(
                     session.attach(cmd)
                 }
             }
-            Log.d(TAG, "Launching QEMU with ${cmd.size} args: $cmd")
 
             // virtiofsd must be listening before QEMU's vhost-user-fs-pci device
             // realizes and connects to the socket, so start the daemon first and
@@ -940,6 +974,7 @@ class QemuEngine @Inject constructor(
             val nativeDir = context.applicationInfo.nativeLibraryDir
             val pb = ProcessBuilder(cmd).directory(context.filesDir)
             pb.environment()["LD_LIBRARY_PATH"] = "$nativeDir:${context.filesDir.absolutePath}"
+            if (neptune) pb.environment().putAll(NeptuneGpuLab.env(context))
             // Tell the launcher where to record QEMU's pid so a later app launch
             // can adopt a VM that survived an app-process death.
             qemuPidFile.delete()
@@ -956,6 +991,19 @@ class QemuEngine @Inject constructor(
             // on its kernel cmdline points it at a real resolver; Windows has
             // no equivalent, which is why Windows had no working DNS.
             pb.environment()["SLIRP_DNS_SERVER"] = resolvedDns(config)
+            // The patched QEMU contains the ramcache block filter. Keep its
+            // policy in the process environment so every writable image node
+            // shares the same validated mode and capacity without adding
+            // Android-specific block layer options to the guest command line.
+            pb.environment()["AURORA_RAMCACHE_MODE"] = config.ramCacheMode
+                .lowercase(Locale.ROOT)
+                .takeIf { it in setOf("off", "safe", "balanced", "high") }
+                ?: "off"
+            pb.environment()["AURORA_RAMCACHE_MB"] = if (config.ramCacheMb <= 0) {
+                "auto"
+            } else {
+                config.ramCacheMb.coerceIn(64, 4096).toString()
+            }
             // Route-A memfd display backend: when x11-debug.conf selects
             // `display=memfd`, tell QEMU's memfd backend which loopback port the
             // app's viewer is listening on so it streams raw frames there instead
@@ -964,17 +1012,6 @@ class QemuEngine @Inject constructor(
             // memfd_display_early_init), so this is zero-risk for normal use.
             if (memfdDisplayEnabled(config)) {
                 pb.environment()["QEMU_MEMFD_PORT"] = X11Constants.MEMFD_PORT.toString()
-            }
-            // Optional CPU pinning: the launcher calls sched_setaffinity() on
-            // itself before exec'ing QEMU, so the VM (and its vCPU threads,
-            // which inherit the affinity) run only on the cores the user picked.
-            // Non-privileged — setting one's own affinity is a plain syscall.
-            // The env var is still named PODROID_BIG_CORES because that is
-            // literally what the packaged launcher reads; it now carries an
-            // arbitrary index list ("6,7" or "0,4,6,7").
-            val pinnedCores = sanitizeCoreList(config.bindCores)
-            if (pinnedCores.isNotEmpty()) {
-                pb.environment()["PODROID_BIG_CORES"] = pinnedCores
             }
             // Henge engine knobs (accel/henge/engine/core/machine.c reads these
             // from the environment at init). HV_SUPERBLOCKS asks the translator
@@ -985,14 +1022,17 @@ class QemuEngine @Inject constructor(
             for ((k, v) in hengeEnv) {
                 pb.environment()[k] = v
             }
-            if (BuildConfig.DEBUG) {
-                if (config.qemuAccel == "henge" && !config.lowPowerMode) {
+            val launchDebug = if (BuildConfig.DEBUG) HengeDebugConfig.read(context) else HengeDebugConfig.DEFAULT
+            if (!isX86 && config.qemuAccel == "henge") {
+                val target = performance?.targetPercent
+                if (target != null) {
+                    pb.environment()["HV_ADPF_VCPU"] = "1"
+                    pb.environment()["HV_ADPF_TARGET_PERCENT"] = target.toString()
+                } else if (performance == null && BuildConfig.DEBUG && !config.lowPowerMode) {
                     pb.environment()["HV_ADPF_VCPU"] = "1"
                 }
-                for ((k, v) in HengeDebugConfig.read(context).env) {
-                    pb.environment()[k] = v
-                }
             }
+            pb.environment().putAll(launchDebug.env)
             val tieredJitEnv = QemuCapabilities.HENGE_TIERED_JIT_ENV
             // Until the switch is first saved, keep honoring the debug file.
             val requestedTieredJit = !isX86 && config.qemuAccel == "henge" &&
@@ -1005,6 +1045,38 @@ class QemuEngine @Inject constructor(
             } else {
                 pb.environment().remove(tieredJitEnv)
             }
+            // High pins only vCPUs. Extreme also isolates the launcher and
+            // main loop on the remaining cores. If every allowed core is
+            // requested, keep the full mask and let Android schedule it.
+            if (!isX86 && config.qemuAccel == "henge" &&
+                (performance == null || performance.prefersFastCores) &&
+                cmd.first() != qemuExe.absolutePath && pb.environment()["HV_VCPU_PIN"] == null
+            ) {
+                val split = withContext(Dispatchers.IO) {
+                    if (QemuCapabilities.supportsHengeVcpuPin(qemuExe)) {
+                        QemuCpuTopology.split(hostCores, effCpus)
+                    } else {
+                        null
+                    }
+                }
+                if (split != null) {
+                    val vcpuMask = split.vcpus.joinToString(",")
+                    val auxMask = split.auxiliary.joinToString(",")
+                    pb.environment()["HV_VCPU_PIN"] = vcpuMask
+                    if (performance == null || performance == QemuCpuPerformance.EXTREME) {
+                        pb.environment()["PODROID_AUX_CORES"] = auxMask
+                    }
+                    if (launchDebug.nvmeIoAffinity &&
+                        cmd.any { it.startsWith("iothread,id=nvmeio0,") }
+                    ) {
+                        pb.environment()["AURORA_NVME_IO_CORES"] =
+                            split.auxiliary.asReversed().joinToString(",")
+                    }
+                    Log.i(TAG, "Henge CPU split: vCPU=$vcpuMask auxiliary=$auxMask")
+                }
+            }
+            Log.d(TAG, "Launching QEMU with ${pb.command().size} args: ${pb.command()}")
+
             // Discard QEMU's stdout. Nothing routes there today (serial/QMP use
             // sockets), but user extra args like `-monitor stdio` could, and an
             // unread OS pipe would fill its buffer and deadlock the VM. Redirect
@@ -1202,7 +1274,7 @@ class QemuEngine @Inject constructor(
             // rather than overwriting with the generic signal-exit message.
             _state.value = when {
                 priorError != null -> priorError
-                exitCode == 0 -> VmState.Stopped
+                deliberate || exitCode == 0 -> VmState.Stopped
                 else -> VmState.Error(formatExitError(exitCode, config.storageAccessEnabled))
             }
         } catch (e: CancellationException) {
@@ -1512,29 +1584,31 @@ class QemuEngine @Inject constructor(
      */
     private fun memfdDisplayEnabled(config: VmConfig): Boolean =
         config.x11DisplayBackend == com.pxkf.qodroid.x11.DisplayBackend.MEMFD &&
+            !NeptuneGpuLab.enabled(config.arch, config.vmMode, config.gpuMode) &&
             (config.vmMode == VmMode.WINDOWS || config.linuxBootMode == LinuxBootMode.UEFI_DISK)
 
     private fun buildCommand(
         qemuExe: File,
         portForwards: List<PortForwardRule>,
         config: VmConfig,
+        effCpus: Int,
+        automaticCacheMb: Int?,
     ): List<String> {
         val args = mutableListOf<String>()
         val isLinuxMode = config.vmMode == VmMode.LINUX
         val isX86 = config.arch == VmArch.X86_64
-        // Power-saving mode caps the vCPU count: under TCG fewer vCPU threads is
-        // markedly less heat. Used for both -smp and the virtio-blk queue count
-        // so the two stay consistent.
-        // Power-saving mode caps at 4; otherwise the stored count is used for
-        // every guest. Windows with 8 was re-tested and is usable; a killed
-        // 8-vCPU boot (exit 137) is host memory pressure, not a vCPU limit.
-        val effCpus = if (config.lowPowerMode) minOf(config.cpus, LOW_POWER_CPUS) else config.cpus
         // ISO-on-USB boot is emitted at the end, after a XHCI bus exists.
         var isoUsbIndex: Int? = null
         // Henge is an ARM64→ARM64 direct-translation accelerator: it cannot
         // execute an x86_64 guest, so a stored "henge" quietly degrades to
         // TCG when the arch selector is on x86_64.
         val useHenge = config.qemuAccel == "henge" && !isX86
+        val hengeJitMb = config.hengeJitMb.takeIf { it > 0 } ?: automaticCacheMb ?: HENGE_ARENA_MB
+        val debugEngine = if (BuildConfig.DEBUG) {
+            HengeDebugConfig.read(context, hengeJitMb)
+        } else {
+            HengeDebugConfig.DEFAULT
+        }
         // aio=native needs a QEMU built with libaio (`--enable-linux-aio`), and
         // QEMU treats a missing one as a fatal option error — it exits 1 at
         // option-parse time, before printing anything to the console, so the VM
@@ -1547,12 +1621,18 @@ class QemuEngine @Inject constructor(
         } else {
             config.diskAio
         }
-        // `-cpu` / `-accel` are engine-owned: they are emitted below, per boot
+        // `-cpu`, `-accel` and `-smp` are engine-owned and emitted below, per boot
         // mode. A stored copy (the shipped default carried one until QEMU
         // 11.1.3) would be passed a second time and the CPU property lookup
         // fails — `can't apply global max-arm-cpu.sve=off: Property not found`
         // (qom/object.c:446) — after which QEMU exits 1 and the VM never boots.
         val userQemuExtras = EngineOwnedArgs.drop(config.qemuExtraArgs.trim())
+        val ioWorkers = config.ioWorkers.coerceIn(IO_WORKER_OPTIONS)
+        // The main-loop pool serves drives without a dedicated IOThread.
+        // Preserve an explicit main-loop object in expert arguments.
+        if (ioWorkers > 0 && !Regex("""(?:^|\s)-object\s+main-loop(?:,|\s|$)""").containsMatchIn(userQemuExtras)) {
+            args += "-object"; args += "main-loop,id=podroid-main-loop,thread-pool-max=$ioWorkers"
+        }
         val customImage = config.customImagePath.trim().let { if (it.isEmpty()) null else File(it) }
 
         // Machine type: user override (only when it matches the arch) or arch
@@ -1619,7 +1699,7 @@ class QemuEngine @Inject constructor(
         // 0x51/0x002, so name the same part here (no comma: -smbios splits on
         // them). Remove this and the name reverts to the machine type.
         args += "-smbios"
-        args += "type=4,manufacturer=Qualcomm,version=Snapdragon 8 Elite (Oryon)"
+        args += SMBIOS_PROCESSOR_INFO
 
         // CPU model: user override (only when it matches the arch) or arch
         // default. A cross-arch leftover CPU (e.g. cortex-a76 after switching
@@ -1687,8 +1767,8 @@ class QemuEngine @Inject constructor(
         // out of the unpacked assets dir via -L, same as the UEFI firmware.
         args += "-L"; args += context.filesDir.absolutePath
 
-        val tbSizeMb = if (config.tbSizeMb > 0) config.tbSizeMb
-                       else if (config.ramMb >= 2048) 512 else 256
+        val tbSizeMb = config.tbSizeMb.takeIf { it > 0 } ?: automaticCacheMb
+            ?: if (config.ramMb >= 2048) 512 else 256
         // Henge runs its own JIT (jit-mb defaults to 256 inside the
         // accelerator); the TCG thread/tb-size knobs don't apply to it.
         if (useHenge) {
@@ -1701,19 +1781,18 @@ class QemuEngine @Inject constructor(
             // Measured on a Windows 11 guest: at the engine's 256 MB default the
             // arena fills within ~50 s of boot and every full flush retranslates
             // 200k+ blocks (34 flushes by 150 s, 94% of them capacity-driven).
-            // 512 MB cut that to 6 in the same window for +300 MB RSS, so bigger
-            // guests get the larger arena and small ones keep the default.
-            // Debug builds may override both the size and the stats interval from
-            // files/henge-debug.conf; release always uses the rule below.
-            val jitMb = if (config.ramMb >= HENGE_BIG_ARENA_RAM_MB) HENGE_BIG_ARENA_MB else HENGE_ARENA_MB
+            // 512 MB cut that to 6 in the same window for +300 MB RSS — but on
+            // memory-tight phones that extra RSS turns into swap thrash, so the
+            // manual setting takes precedence over the host-memory budget.
+            // Debug builds may still override the
+            // size and the stats interval from files/henge-debug.conf.
             args += "-accel"; args += if (BuildConfig.DEBUG) {
-                val debug = HengeDebugConfig.read(context, jitMb)
                 // A debug conf stats interval wins; otherwise the in-app
                 // counter setting applies to the lab build as well.
-                val stats = if (debug.accelArg.contains(",stats=")) 0 else config.hengeStatsSeconds
-                HengeDebugConfig.accelArgFor(jitMb, stats)
+                if (debugEngine.accelArg.contains(",stats=")) debugEngine.accelArg
+                else HengeDebugConfig.accelArgFor(debugEngine.jitMb, config.hengeStatsSeconds)
             } else {
-                HengeDebugConfig.accelArgFor(jitMb, config.hengeStatsSeconds)
+                HengeDebugConfig.accelArgFor(hengeJitMb, config.hengeStatsSeconds)
             }
         } else {
             args += "-accel"; args += "tcg,thread=${config.tcgThread},tb-size=$tbSizeMb"
@@ -1723,7 +1802,7 @@ class QemuEngine @Inject constructor(
         // Debug A/B (files/henge-debug.conf MEM_PREALLOC=1): touch all guest RAM
         // at startup so boot does not fault it in page by page. Costs the full
         // 4 GB up front; release builds never set it.
-        if (BuildConfig.DEBUG && HengeDebugConfig.read(context).memPrealloc) {
+        if (debugEngine.memPrealloc) {
             args += "-mem-prealloc"
         }
         // vhost-user (virtiofs) requires the guest RAM to be a shared memory
@@ -1778,7 +1857,7 @@ class QemuEngine @Inject constructor(
             val iothread0Needed = isVirtioDiskBus(config.diskInterface) ||
                 (secondDiskReady && isVirtioDiskBus(config.secondDiskInterface))
             if (iothread0Needed) {
-                args += "-object"; args += iothreadSpec("iothread0", config.ioPollEnabled)
+                args += "-object"; args += iothreadSpec("iothread0", config.ioPollEnabled, ioWorkers)
             }
             if (diskFile == null || !diskFile.exists()) {
                 Log.w(TAG, "User image not found at ${diskFile?.absolutePath ?: "<empty>"}")
@@ -1812,14 +1891,39 @@ class QemuEngine @Inject constructor(
                         args += "-device"; args += "scsi-hd,drive=drive1,bus=scsi0.0,bootindex=$diskIndex"
                     }
                     "nvme" -> {
+                        val windowsHenge = useHenge && config.vmMode == VmMode.WINDOWS
+                        val requestedWorkers = debugEngine.resolveNvmeIoThreads(config.nvmeIoThreads)
+                        val nvmeThread = buildString {
+                            if (windowsHenge && requestedWorkers > 0) {
+                                val count = if (requestedWorkers > 1 &&
+                                    !QemuCapabilities.supportsNvmeIoWorkers(qemuExe)
+                                ) {
+                                    Log.w(TAG, "NVMe I/O worker mapping unavailable, using one IOThread")
+                                    1
+                                } else {
+                                    requestedWorkers
+                                }
+                                repeat(count) { index ->
+                                    val id = "nvmeio$index"
+                                    args += "-object"
+                                    args += iothreadSpec(id, poll = false, workers = ioWorkers)
+                                    val property = if (index == 0) "iothread" else "aurora-iothread${index + 1}"
+                                    append(",$property=$id")
+                                }
+                                if (count > 1 && QemuCapabilities.supportsNvmeQueueThread(qemuExe)) {
+                                    args += "-object"
+                                    args += iothreadSpec("nvmequeue", poll = false, workers = ioWorkers)
+                                    append(",aurora-queue-iothread=nvmequeue")
+                                }
+                            }
+                        }
                         args += "-device"
-                        // The patched engine supports iothread= for NVMe, but on
-                        // Henge Windows guests stay on INTx (its=off), so the
-                        // iothread still needs the BQL for every interrupt and
-                        // measured 4K random I/O slower than the main loop.
-                        // Keep the validated path; the device property remains
-                        // available for MSI-X capable guests.
-                        args += "nvme,drive=drive1,serial=qodroid_nvme,bootindex=$diskIndex"
+                        val queueLimit = if (windowsHenge) {
+                            debugEngine.nvmeIoQueues?.let { ",max_ioqpairs=$it" }.orEmpty()
+                        } else {
+                            ""
+                        }
+                        args += "nvme,drive=drive1,serial=qodroid_nvme,bootindex=$diskIndex$nvmeThread$queueLimit"
                     }
                     "usb" -> {
                         // USB mass storage for the SYSTEM disk. Windows ARM64's
@@ -1844,11 +1948,11 @@ class QemuEngine @Inject constructor(
                         args += "virtio-blk-pci,drive=drive1,num-queues=${blkQueues(effCpus)},iothread=iothread0,bootindex=$diskIndex"
                     }
                 }
-                args += "-drive";  args += "file=${diskFile.absolutePath},if=none,id=drive1,format=${diskFormatFor(diskFile)},cache=${config.diskCache},aio=$effAio,discard=${config.diskDiscard},detect-zeroes=${config.diskDetectZeroes}"
+                args += "-drive";  args += writableDriveSpec(qemuExe, diskFile, "drive1", config, effAio)
 
                 // ── Optional second data disk (both arches, any bus) ──
                 // drive4: drive1-3 are the first disk / installer ISO / driver ISO.
-                attachSecondDisk(args, config, effCpus, effAio, iothread0Present = iothread0Needed)
+                attachSecondDisk(args, qemuExe, config, effCpus, effAio, iothread0Present = iothread0Needed)
             }
 
             // ── ISO installer (CD-ROM) ──
@@ -2034,15 +2138,15 @@ class QemuEngine @Inject constructor(
             // Persistent ext4 overlay (storage.img) — writable upper layer.
             val storagePath = ensureStorageImage(config.storageSizeGb)
             if (storagePath.exists()) {
-                args += "-object"; args += iothreadSpec("iothread0", config.ioPollEnabled)
+                args += "-object"; args += iothreadSpec("iothread0", config.ioPollEnabled, ioWorkers)
                 args += "-device"; args += "virtio-blk-pci,drive=drive1,num-queues=${blkQueues(effCpus)},iothread=iothread0"
-                args += "-drive";  args += "file=${storagePath.absolutePath},if=none,id=drive1,format=raw,cache=${config.diskCache},aio=$effAio,discard=${config.diskDiscard},detect-zeroes=${config.diskDetectZeroes}"
+                args += "-drive";  args += writableDriveSpec(qemuExe, storagePath, "drive1", config, effAio, "raw")
             }
 
             // Read-only Alpine squashfs — lower layer of the overlay.
             val rootfsImg = File(context.filesDir, "alpine-rootfs.squashfs")
             if (rootfsImg.exists()) {
-                args += "-object"; args += "iothread,id=iothread1"
+                args += "-object"; args += iothreadSpec("iothread1", poll = false, workers = ioWorkers)
                 args += "-device"; args += "virtio-blk-pci,drive=drive2,num-queues=${blkQueues(effCpus)},iothread=iothread1"
                 args += "-drive";  args += "file=${rootfsImg.absolutePath},if=none,id=drive2,format=raw,readonly=on,cache=${config.diskCache},aio=$effAio"
             } else {
@@ -2053,7 +2157,7 @@ class QemuEngine @Inject constructor(
             // drive4 is free here too (drive1 = overlay storage, drive2 = rootfs).
             // iothread0 only exists when storage.img does, so tell the helper —
             // its virtio-blk branch must not reference a missing iothread.
-            attachSecondDisk(args, config, effCpus, effAio, iothread0Present = storagePath.exists())
+            attachSecondDisk(args, qemuExe, config, effCpus, effAio, iothread0Present = storagePath.exists())
         }
 
         // ── Display device + QEMU VNC server ──
@@ -2067,6 +2171,7 @@ class QemuEngine @Inject constructor(
         // An x86-only VGA model makes no sense on arm64 `virt` (no VGA slot →
         // no display at all), so it falls back to auto there.
         val gpu = config.gpuMode
+        val neptune = NeptuneGpuLab.enabled(config.arch, config.vmMode, gpu)
         val x86OnlyGpu = setOf("std", "cirrus", "vmware", "qxl", "virtio-vga")
         val armOnlyGpu = setOf("ramfb", "virtio-gpu", "ramfb+virtio-gpu")
         val effectiveGpu = when {
@@ -2075,6 +2180,7 @@ class QemuEngine @Inject constructor(
             // hostmem=2G, so a value stored by an earlier build (or set-gpu)
             // falls back to auto rather than emitting a bogus "-vga" model.
             gpu == "virtio-gpu-gl" -> "auto"
+            gpu == NeptuneGpuLab.MODE && !neptune -> "auto"
             !isX86 && gpu in x86OnlyGpu -> "auto"
             isX86 && gpu in armOnlyGpu -> "auto"
             else -> gpu
@@ -2128,13 +2234,17 @@ class QemuEngine @Inject constructor(
                 args += "-device"; args += "ramfb"
                 args += "-device"; args += "virtio-gpu-pci"
             }
+            NeptuneGpuLab.MODE -> {
+                args += "-device"; args += NeptuneGpuLab.DEVICE
+                args += "-device"; args += "ramfb"
+            }
             // x86: virtio-vga is -vga virtio (classic VGA + virtio, works with
             // the guest's virtio-gpu driver). Other x86 models are -vga <model>.
             "virtio-vga" -> { args += "-vga"; args += "virtio" }
             else -> { args += "-vga"; args += effectiveGpu }
         }
         if (config.vncEnabled) {
-            val bind = if (config.vncExpose) "0.0.0.0" else "127.0.0.1"
+            val bind = if (config.vncExpose && !neptune) "0.0.0.0" else "127.0.0.1"
             // -vnc takes a DISPLAY number, not a port: QEMU binds 5900+display.
             // Pass VNC_DISPLAY (1) so it binds 5901 — passing the port (5901)
             // here made QEMU bind 5900+5901=11801, so nothing ever listened on
@@ -2145,7 +2255,8 @@ class QemuEngine @Inject constructor(
             // fight over 5901. NOTE: the value is a sharing POLICY
             // (allow-exclusive|force-shared|ignore), not on/off — "share=on" is
             // rejected with "unknown vnc share= option" and QEMU exits 1.
-            args += "-vnc"; args += "$bind:${X11Constants.VNC_DISPLAY},share=force-shared"
+            val display = if (neptune) NeptuneGpuLab.VNC_OPTIONS else ""
+            args += "-vnc"; args += "$bind:${X11Constants.VNC_DISPLAY}$display,share=force-shared"
         }
         // Absolute pointing: usb-tablet gives the guest exact cursor coordinates.
         // The USB controller is configurable (qemu-xhci, nec-usb-xhci, etc.).
@@ -2308,7 +2419,7 @@ class QemuEngine @Inject constructor(
         args += "-display"; args += "none"
         args += "-qmp";     args += "unix:$qmpSocketPath,server,nowait"
 
-        // User extras appended last; `-cpu` / `-accel` were already stripped
+        // User extras appended last; CPU options were already stripped
         // above because the engine owns them.
         if (userQemuExtras.isNotEmpty()) {
             args += userQemuExtras.split(Regex("\\s+"))
@@ -2460,21 +2571,6 @@ class QemuEngine @Inject constructor(
         if (config.vmMode == VmMode.WINDOWS) config.customImagePath else config.linuxDiskPath
 
     /**
-     * Reduce a user-supplied core list ("6,7", "0, 4 ,6") to the canonical
-     * "6,7" form the launcher parses. Out-of-range indexes (>= online CPUs) and
-     * non-numeric noise are dropped; an empty result means "do not pin".
-     */
-    private fun sanitizeCoreList(raw: String): String {
-        val max = Runtime.getRuntime().availableProcessors()
-        return raw.split(',', ' ', ';', '\n')
-            .mapNotNull { it.trim().toIntOrNull() }
-            .filter { it in 0 until max }
-            .distinct()
-            .sorted()
-            .joinToString(",")
-    }
-
-    /**
      * Decode a QEMU process exit code into a user-facing error string. Process
      * exit codes ≥128 are POSIX-encoded signals (128 + signum). On some devices
      * (notably Tensor / ARMv9.2 PAC) virtio-9p crashes the QEMU worker with
@@ -2522,7 +2618,7 @@ class QemuEngine @Inject constructor(
     companion object {
         private const val TAG = "QemuEngine"
         /** vCPU ceiling applied when power-saving mode is on. */
-        private const val LOW_POWER_CPUS = 4
+        internal val IO_WORKER_OPTIONS = 0..8
 
         /**
          * Henge engine knobs (accel/henge/engine/core/machine.c reads these from
@@ -2533,7 +2629,16 @@ class QemuEngine @Inject constructor(
          *   decompressing R/U 2343/2336/2378/2346 ->  1663/1633/1627/1698  (-30%)
          * (i.e. Tot rating ~7685 -> ~5000). Off is also the upstream default.
          */
-        private val hengeEnv: Map<String, String> = emptyMap()
+        private val hengeEnv: Map<String, String> = if (BuildConfig.DEBUG) {
+            mapOf(
+                // r0040: shorter unchecked EL0 indirect-jump cache hit path.
+                "HV_XJUMP_USER" to "1",
+                // r0041: reuse the validated main-RAM mapping during page walks.
+                "HV_WALK_RAM" to "1",
+            )
+        } else {
+            emptyMap()
+        }
 
         /**
          * `-accel` argument for henge. jit-mb is reachable only because of the
@@ -2541,11 +2646,10 @@ class QemuEngine @Inject constructor(
          *   8 vCPU + jit 256 (this) vs 8 vCPU + jit 512, both 7-Zip 26.06.
          */
         private const val hengeAccelArg = "henge"
-        /** JIT arena sizes (MB): `jit-mb`. See the -accel comment in buildCommand. */
+        private const val SMBIOS_PROCESSOR_INFO =
+            "type=4,manufacturer=Qualcomm,version=Snapdragon 8 Elite (Oryon)"
+        /** Engine-default JIT arena (MB): `jit-mb`. See the -accel comment in buildCommand. */
         private const val HENGE_ARENA_MB = 256
-        private const val HENGE_BIG_ARENA_MB = 512
-        /** Guest RAM from which the larger arena is worth its ~300 MB of RSS. */
-        private const val HENGE_BIG_ARENA_RAM_MB = 3072
         private const val STDERR_TAIL_LINES = 40
 
         /**
@@ -2675,6 +2779,7 @@ class QemuEngine @Inject constructor(
          */
         fun attachSecondDisk(
             args: MutableList<String>,
+            qemu: File,
             config: VmConfig,
             effCpus: Int,
             effAio: String,
@@ -2730,7 +2835,37 @@ class QemuEngine @Inject constructor(
                 }
             }
             args += "-drive"
-            args += "file=${file.absolutePath},if=none,id=drive4,format=$format,cache=${config.diskCache},aio=$effAio,discard=${config.diskDiscard},detect-zeroes=${config.diskDetectZeroes}"
+            args += writableDriveSpec(qemu, file, "drive4", config, effAio, format)
+        }
+
+        /**
+         * Build a legacy -drive string with the ramcache filter in front of the
+         * real format node. The filter is opt-in through settings, so old
+         * images and the explicit off mode keep the exact pre-cache command.
+         */
+        fun writableDriveSpec(
+            qemu: File,
+            file: File,
+            id: String,
+            config: VmConfig,
+            effAio: String,
+            formatOverride: String? = null,
+        ): String {
+            val format = formatOverride ?: diskFormatFor(file)
+            val filename = file.absolutePath.replace(",", ",,")
+            val driveOptions = "if=none,id=$id,cache=${config.diskCache}"
+            val blockOptions = "discard=${config.diskDiscard},detect-zeroes=${config.diskDetectZeroes}"
+            val mode = config.ramCacheMode.lowercase(Locale.ROOT).let {
+                if (QemuCapabilities.supportsRamCache(qemu)) it else "off"
+            }
+            return if (mode in setOf("safe", "balanced", "high")) {
+                // The filter wraps the image format, which opens a file protocol
+                // node. The filename and AIO backend belong to that innermost node.
+                "driver=ramcache,file.driver=$format,file.file.driver=file," +
+                    "file.file.filename=$filename,file.file.aio=$effAio,$driveOptions,$blockOptions"
+            } else {
+                "file=$filename,$driveOptions,aio=$effAio,$blockOptions,format=$format"
+            }
         }
 
         /**
@@ -2739,11 +2874,14 @@ class QemuEngine @Inject constructor(
          * without a sleep/wakeup round-trip between back-to-back requests — this
          * targets the LOW-queue-depth random-I/O latency wall (CPU idles 88%
          * waiting). It burns CPU/heat, so it is opt-in ("low-latency I/O"), off by
-         * default; without it the iothread keeps QEMU's default (small) polling.
+         * default. Workers are created on demand by QEMU's AioContext pool.
          */
-        fun iothreadSpec(id: String, poll: Boolean): String =
-            if (poll) "iothread,id=$id,poll-max-ns=100000,poll-grow=2,poll-shrink=0"
-            else "iothread,id=$id"
+        fun iothreadSpec(id: String, poll: Boolean, workers: Int = 0): String = buildString {
+            append("iothread,id=$id")
+            if (poll) append(",poll-max-ns=100000,poll-grow=2,poll-shrink=0")
+            else append(",poll-max-ns=0")
+            if (workers > 0) append(",thread-pool-max=$workers")
+        }
 
         /** Packaged emulator name. QEMU is renamed to lib*.so for the APK. */
         private const val QEMU_AARCH64_NAME = "libqemu-system-aarch64.so"

@@ -295,8 +295,10 @@ fun SettingsScreen(
                 )
 
                 // ── VM RESOURCES ──────────────────────────────────────
+                val armGuest by viewModel.isArmGuest.collectAsStateWithLifecycle()
                 VmResourcesSection(
                     vmNotRunning = vmNotRunning,
+                    reserveCores = ui.vmMode != VmMode.WINDOWS || !armGuest,
                     lowPowerMode = lowPowerMode,
                     onLowPowerModeChange = viewModel::setLowPowerMode,
                     loadBalanceEnabled = ui.loadBalanceEnabled,
@@ -772,6 +774,7 @@ private fun LanguageSection(
 @Composable
 private fun VmResourcesSection(
     vmNotRunning: Boolean,
+    reserveCores: Boolean,
     lowPowerMode: Boolean,
     onLowPowerModeChange: (Boolean) -> Unit,
     loadBalanceEnabled: Boolean,
@@ -848,6 +851,8 @@ private fun VmResourcesSection(
         currentCpus = vmCpus,
         onChange = onVmCpusChange,
         enabled = vmNotRunning && !loadBalanceEnabled,
+        lowPowerMode = lowPowerMode,
+        reserveCores = reserveCores,
     )
     VmBandwidthChips(
         currentMbps = bandwidthMbps,

@@ -103,16 +103,21 @@ IOThread 保持热**、**完成通知直通 GIC**。其余全部复用 QEMU 已�
 
 ## 3. 实施顺序与开关（每步可 A/B、可回退）
 
-> 2026-12-26 真机第①步已完成，数据见
-> `docs/benchmarks/2026-12-26-nvme-latency-split.md`：doorbell→SQ 实测 41 µs、
-> CQ BH 25 µs，交接①②合计不到 70 µs，**不是主因**；`its=on`（应用当前的 MSI-X）
-> 比 `its=off`（INTx）每个 4K IO 慢约 170 µs。下表按新数据重排：
-> 先做真实 Win11 上的 `its` A/B（步骤 1b）和 T9→T10 埋点（步骤 2b），
-> IOThread + poll（原步骤 2）降为可选。
+> r0028 的 WinPE 对照测得 MSI-X 的 4 KiB QD1 读中位延迟比 INTx 高 166 µs。
+> 后续 `HENGE_COST` 对照将主要差异缩小到 QEMU 的 IAR 服务时间。
+> 0029 已优化 GICv3 的 LPI 待处理表扫描，保留 `HENGE_LPI_BYTE_SCAN=1` 做同版本对照。
+> 见 [中断扫描实测](benchmarks/2026-12-26-gic-lpi-scan.md)。真实 Win11 的完整工作负载
+> 仍需验证，IOThread 轮询和引擎直注中断按剩余瓶颈评估。
+>
+> 随后的 [随机 4 KiB 对照](benchmarks/2026-12-26-random-4k.md) 显示，主循环配合
+> 0030 非阻塞缓存读时，读 P99 为 723 µs。独立 IOThread 留作实验开关。新建差分盘
+> 优先验证 64 KiB + Extended L2。0031 的采样表将后续中断分析聚焦到 GIC pending
+> 至 IAR 的 vCPU 和客机路径。
 
 | 步 | 改动 | 开关 | 验证 | 风险 |
 |---|---|---|---|---|
 | 1 | 真机跑 0028：`windows_bench.py --trace --stats`，`--its on/off` 各一轮 | 无代码 | `nvme_trace_table.py`：doorbell→SQ、提交→完成、完成→CQE 三段；`irq_msix/irq_pin` 计数 | 装包会停当前 VM |
+| 1a | QEMU GICv3 LPI 表分块读取（0029） | `HENGE_LPI_BYTE_SCAN=1` 恢复逐字节扫描 | IAR 服务时间、4 KiB QD1、优先级顺序 | RAM 映射与中断选择 |
 | 1b | 真实 Win11 虚拟机上 `its=off` 对照（启动、USB、NVMe、桌面交互） | `-M virt,…,its=off`（应用设置项，待加） | 启动与安装盘可见、4K QD1、掉帧 | INTx 下 xHCI/NVMe 共线；Win11 未在该模式实测 |
 | 2 | （降为可选）NVMe 挂 IOThread + `poll-max-ns` | `iothread=iothread0,poll-max-ns=…`，`--iothread` 夹具开关 | 同上；看 CPU 温度 | 轮询发热；交接①上限 41 µs |
 | 2b | T9→T10 埋点：桥接层记设备置线，`is_icc_iar1` 处求差 | `henge,stats=1` | 两种 its 模式的分位数 | 仅统计 |

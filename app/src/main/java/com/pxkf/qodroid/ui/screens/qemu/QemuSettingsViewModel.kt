@@ -8,6 +8,7 @@ import com.pxkf.qodroid.data.repository.SettingsRepository
 import com.pxkf.qodroid.engine.HengeDebugConfig
 import com.pxkf.qodroid.engine.LinuxBootMode
 import com.pxkf.qodroid.engine.QemuCapabilities
+import com.pxkf.qodroid.engine.QemuCpuPerformance
 import com.pxkf.qodroid.engine.VmArch
 import com.pxkf.qodroid.engine.VmMode
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -45,6 +46,10 @@ class QemuSettingsViewModel @Inject constructor(
         .stateIn(viewModelScope, SharingStarted.Eagerly, "writeback")
     val diskAio: StateFlow<String> = settingsRepository.qemuDiskAio
         .stateIn(viewModelScope, SharingStarted.Eagerly, "threads")
+    val ramCacheMode: StateFlow<String> = settingsRepository.qemuRamCacheMode
+        .stateIn(viewModelScope, SharingStarted.Eagerly, "balanced")
+    val ramCacheMb: StateFlow<Int> = settingsRepository.qemuRamCacheMb
+        .stateIn(viewModelScope, SharingStarted.Eagerly, 1024)
     /**
      * Whether the bundled QEMU for the current arch actually implements
      * `aio=native` (it needs libaio). The engine silently degrades to `threads`
@@ -64,10 +69,14 @@ class QemuSettingsViewModel @Inject constructor(
         .stateIn(viewModelScope, SharingStarted.Eagerly, "std")
     val gpuMode: StateFlow<String> = settingsRepository.qemuGpuMode
         .stateIn(viewModelScope, SharingStarted.Eagerly, "auto")
+    val ahbPresent: StateFlow<Boolean> = settingsRepository.qemuAhbPresent
+        .stateIn(viewModelScope, SharingStarted.Eagerly, true)
     val usbController: StateFlow<String> = settingsRepository.qemuUsbController
         .stateIn(viewModelScope, SharingStarted.Eagerly, "qemu-xhci")
     val usbTablet: StateFlow<Boolean> = settingsRepository.qemuUsbTablet
         .stateIn(viewModelScope, SharingStarted.Eagerly, true)
+    val cpuPerformance = settingsRepository.qemuCpuPerformance
+        .stateIn(viewModelScope, SharingStarted.Eagerly, QemuCpuPerformance.BALANCED.setting)
     val tcgThread: StateFlow<String> = settingsRepository.qemuTcgThread
         .stateIn(viewModelScope, SharingStarted.Eagerly, "multi")
     val tbSizeMb: StateFlow<Int> = settingsRepository.qemuTbSizeMb
@@ -92,9 +101,30 @@ class QemuSettingsViewModel @Inject constructor(
             })
         }
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+    val hengeJitMb: StateFlow<Int> = settingsRepository.hengeJitMb
+        .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
     val highmem: StateFlow<Boolean> = settingsRepository.qemuHighmem
         .stateIn(viewModelScope, SharingStarted.Eagerly, true)
     val ioPoll: StateFlow<Boolean> = settingsRepository.qemuIoPoll
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+    val ioWorkers: StateFlow<Int> = settingsRepository.qemuIoWorkers
+        .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
+    val nvmeIoThreads: StateFlow<Int> = settingsRepository.qemuNvmeIoThreads
+        .map { count ->
+            val engine = if (count == null && BuildConfig.DEBUG) {
+                withContext(Dispatchers.IO) { HengeDebugConfig.read(context) }
+            } else {
+                HengeDebugConfig.DEFAULT
+            }
+            engine.resolveNvmeIoThreads(count)
+        }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
+    val nvmeIoThreadsSupported: StateFlow<Boolean> = settingsRepository.vmArch
+        .map { arch ->
+            arch == VmArch.ARM64 && withContext(Dispatchers.IO) {
+                QemuCapabilities.supportsNvmeQueueThread(QemuCapabilities.executableFor(context, arch))
+            }
+        }
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
     val tpm2: StateFlow<Boolean> = settingsRepository.qemuTpm2
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
@@ -119,21 +149,30 @@ class QemuSettingsViewModel @Inject constructor(
     fun setIsoInterface(v: String) = viewModelScope.launch { settingsRepository.setQemuIsoInterface(v) }
     fun setDiskCache(v: String) = viewModelScope.launch { settingsRepository.setQemuDiskCache(v) }
     fun setDiskAio(v: String) = viewModelScope.launch { settingsRepository.setQemuDiskAio(v) }
+    fun setRamCacheMode(v: String) = viewModelScope.launch { settingsRepository.setQemuRamCacheMode(v) }
+    fun setRamCacheMb(v: Int) = viewModelScope.launch { settingsRepository.setQemuRamCacheMb(v) }
     fun setDiskDiscard(v: String) = viewModelScope.launch { settingsRepository.setQemuDiskDiscard(v) }
     fun setDiskDetectZeroes(v: String) = viewModelScope.launch { settingsRepository.setQemuDiskDetectZeroes(v) }
     fun setNicModel(v: String) = viewModelScope.launch { settingsRepository.setQemuNicModel(v) }
     fun setVgaModel(v: String) = viewModelScope.launch { settingsRepository.setQemuVgaModel(v) }
     fun setGpuMode(v: String) = viewModelScope.launch { settingsRepository.setQemuGpuMode(v) }
+    fun setAhbPresent(v: Boolean) = viewModelScope.launch { settingsRepository.setQemuAhbPresent(v) }
     fun setUsbController(v: String) = viewModelScope.launch { settingsRepository.setQemuUsbController(v) }
     fun setUsbTablet(v: Boolean) = viewModelScope.launch { settingsRepository.setQemuUsbTablet(v) }
+    fun setCpuPerformance(value: String) = viewModelScope.launch {
+        settingsRepository.setQemuCpuPerformance(QemuCpuPerformance.fromSetting(value))
+    }
     fun setTcgThread(v: String) = viewModelScope.launch { settingsRepository.setQemuTcgThread(v) }
     fun setTbSizeMb(v: Int) = viewModelScope.launch { settingsRepository.setQemuTbSizeMb(v) }
     fun setQemuDns(v: String) = viewModelScope.launch { settingsRepository.setQemuDns(v) }
     fun setQemuTimeSync(v: Boolean) = viewModelScope.launch { settingsRepository.setQemuTimeSync(v) }
     fun setQemuAccel(v: String) = viewModelScope.launch { settingsRepository.setQemuAccel(v) }
     fun setHengeTieredJit(v: Boolean) = viewModelScope.launch { settingsRepository.setHengeTieredJit(v) }
+    fun setHengeJitMb(v: Int) = viewModelScope.launch { settingsRepository.setHengeJitMb(v) }
     fun setHighmem(v: Boolean) = viewModelScope.launch { settingsRepository.setQemuHighmem(v) }
     fun setIoPoll(v: Boolean) = viewModelScope.launch { settingsRepository.setQemuIoPoll(v) }
+    fun setIoWorkers(v: Int) = viewModelScope.launch { settingsRepository.setQemuIoWorkers(v) }
+    fun setNvmeIoThreads(v: Int) = viewModelScope.launch { settingsRepository.setQemuNvmeIoThreads(v) }
     fun setTpm2(v: Boolean) = viewModelScope.launch { settingsRepository.setQemuTpm2(v) }
     fun setQcow2ExtendedL2(v: Boolean) = viewModelScope.launch { settingsRepository.setQcow2ExtendedL2(v) }
     fun setQcow2LazyRefcounts(v: Boolean) = viewModelScope.launch { settingsRepository.setQcow2LazyRefcounts(v) }

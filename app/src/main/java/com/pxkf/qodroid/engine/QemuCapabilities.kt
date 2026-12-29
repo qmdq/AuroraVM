@@ -35,9 +35,14 @@ object QemuCapabilities {
      */
     private const val NATIVE_AIO_UNSUPPORTED_MARKER =
         "aio=native was specified, but is not supported in this build"
+    private const val RAMCACHE_MARKER = "ramcache: closing with"
 
     private val nativeAioCache = ConcurrentHashMap<String, Boolean>()
     private val hengeTieredJitCache = ConcurrentHashMap<String, Boolean>()
+    private val hengeVcpuPinCache = ConcurrentHashMap<String, Boolean>()
+    private val nvmeIoWorkersCache = ConcurrentHashMap<String, Boolean>()
+    private val nvmeQueueThreadCache = ConcurrentHashMap<String, Boolean>()
+    private val ramCacheCache = ConcurrentHashMap<String, Boolean>()
 
     /** The QEMU executable backing [arch]. */
     fun executableFor(context: Context, arch: VmArch): File = File(
@@ -59,9 +64,30 @@ object QemuCapabilities {
     fun supportsNativeAio(context: Context, arch: VmArch): Boolean =
         supportsNativeAio(executableFor(context, arch))
 
+    /** True only for a native QEMU that contains the Aurora ramcache filter. */
+    fun supportsRamCache(binary: File): Boolean =
+        ramCacheCache.getOrPut("${binary.absolutePath}@${binary.length()}@${binary.lastModified()}") {
+            runCatching { containsAscii(binary, RAMCACHE_MARKER) }.getOrDefault(false)
+        }
+
     internal fun supportsHengeTieredJit(binary: File): Boolean =
         hengeTieredJitCache.getOrPut("${binary.absolutePath}@${binary.length()}") {
             runCatching { containsAscii(binary, HENGE_TIERED_JIT_ENV) }.getOrDefault(false)
+        }
+
+    internal fun supportsHengeVcpuPin(binary: File): Boolean =
+        hengeVcpuPinCache.getOrPut("${binary.absolutePath}@${binary.length()}@${binary.lastModified()}") {
+            runCatching { containsAscii(binary, "HV_VCPU_PIN") }.getOrDefault(false)
+        }
+
+    internal fun supportsNvmeIoWorkers(binary: File): Boolean =
+        nvmeIoWorkersCache.getOrPut("${binary.absolutePath}@${binary.length()}@${binary.lastModified()}") {
+            runCatching { containsAscii(binary, "aurora-iothread4") }.getOrDefault(false)
+        }
+
+    internal fun supportsNvmeQueueThread(binary: File): Boolean =
+        nvmeQueueThreadCache.getOrPut("${binary.absolutePath}@${binary.length()}@${binary.lastModified()}") {
+            runCatching { containsAscii(binary, "aurora-queue-iothread") }.getOrDefault(false)
         }
 
     /** Streaming substring search over a binary, so a 78 MB .so never lands in RAM. */

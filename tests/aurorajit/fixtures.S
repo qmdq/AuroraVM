@@ -120,4 +120,17 @@ aurora_tpidr:
     ret
 aurora_tpidr_end:
 .size aurora_tpidr, .-aurora_tpidr
+.text
+.global bench_xjump
+bench_xjump:
+    stp x28, x30, [sp, #-16]!
+    mov x28, x0
+    adr x4, 2f
+    str x4, [x3, #8]
+1:  mov x7, x1
+    br x5
+2:  sub x2, x2, #1
+    cbnz x2, 1b
+    ldp x28, x30, [sp], #16
+    ret
 .section .note.GNU-stack,"",%progbits

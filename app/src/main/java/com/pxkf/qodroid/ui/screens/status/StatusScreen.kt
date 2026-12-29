@@ -59,6 +59,7 @@ import com.pxkf.qodroid.ui.components.PodroidTopBar
 import com.pxkf.qodroid.ui.components.VmLoadGraph
 import com.pxkf.qodroid.ui.theme.PodroidTokens
 import com.pxkf.qodroid.util.HostMetrics
+import com.pxkf.qodroid.util.QemuCpuTopology
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -295,8 +296,16 @@ fun StatusScreen(
                                     )
                                 }
                             }
+                            CpuPerformanceDetails(viewModel)
                         }
                         1 -> {
+                            PodroidListRow(
+                                label = stringResource(R.string.status_cpu_tb_hit),
+                                value = hengeStats?.takeIf { ui.vmState is VmState.Running }
+                                    ?.tbLookupHitPercent?.let { String.format(Locale.US, "%.1f%%", it) }
+                                    ?: stringResource(R.string.status_engine_unavailable),
+                                mono = true,
+                            )
                             // Aurora engine counters. The engine only emits this block when
                             // the interval is non-zero, so an idle section explains the
                             // switch instead of showing a wall of zero-valued rows.
@@ -419,7 +428,8 @@ fun StatusScreen(
                                     PodroidListRow(
                                         label = stringResource(R.string.status_engine_cache),
                                         value = "${s.blocksHeld} · " +
-                                            String.format(Locale.US, "%.1f MB", s.jitMb),
+                                            String.format(Locale.US, "%.1f MiB", s.jitMb) +
+                                            (s.jitCapacityMb?.let { " / $it MiB" } ?: ""),
                                         mono = true,
                                     )
                                     PodroidSectionHeader(stringResource(R.string.stats_mmu))
@@ -660,5 +670,66 @@ private fun backendLabel(selection: EngineSelection, activeId: String): String {
         // AVF) - say so instead of claiming AVF is active.
         EngineSelection.AVF -> if (activeId == "avf") activeLabel else activeLabel + stringResource(R.string.backend_fallback_suffix)
         EngineSelection.QEMU -> activeLabel
+    }
+}
+
+@Composable
+private fun CpuPerformanceDetails(viewModel: StatusViewModel) {
+    val details by viewModel.cpuDetails.collectAsStateWithLifecycle()
+    val missing = stringResource(R.string.status_engine_unavailable)
+    val thermalLabels = when (details.thermalStatus) {
+        0 -> R.string.status_cpu_thermal_none
+        1 -> R.string.status_cpu_thermal_light
+        2 -> R.string.status_cpu_thermal_moderate
+        3 -> R.string.status_cpu_thermal_severe
+        4 -> R.string.status_cpu_thermal_critical
+        5 -> R.string.status_cpu_thermal_emergency
+        6 -> R.string.status_cpu_thermal_shutdown
+        else -> R.string.status_engine_unavailable
+    }
+    PodroidListRow(
+        label = stringResource(R.string.status_cpu_thermal),
+        value = stringResource(thermalLabels),
+    )
+    PodroidListRow(
+        label = stringResource(R.string.status_cpu_recommended_vcpus),
+        value = details.recommendedVcpus?.toString() ?: missing,
+    )
+    PodroidSectionHeader(stringResource(R.string.status_cpu_frequency))
+    if (details.cores.isEmpty()) Text(missing)
+    details.cores.forEach { core ->
+        val label = when (core.tier) {
+            QemuCpuTopology.Tier.PRIME -> stringResource(R.string.status_cpu_prime)
+            QemuCpuTopology.Tier.PERFORMANCE -> stringResource(R.string.status_cpu_performance)
+            QemuCpuTopology.Tier.EFFICIENCY -> stringResource(R.string.status_cpu_efficiency)
+            null -> missing
+        }
+        val frequency = core.actualKhz?.let { "${it / 1000} MHz" } ?: missing
+        val maxFrequency = core.maxKhz?.let { "${it / 1000} MHz" } ?: missing
+        PodroidListRow(
+            label = stringResource(R.string.status_cpu_core_label, core.id, label),
+            value = stringResource(R.string.status_cpu_core_frequency, frequency, maxFrequency),
+        )
+        Text(
+            text = stringResource(
+                R.string.status_cpu_core_capacity,
+                core.capacity?.toString() ?: missing,
+                core.policyKhz?.let { "${it / 1000} MHz" } ?: missing,
+            ),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+
+    PodroidSectionHeader(stringResource(R.string.status_cpu_thread_usage))
+    val threads = details.threads
+    if (threads == null) Text(missing)
+    threads.orEmpty().forEach { thread ->
+        val name = thread.vcpu?.let { stringResource(R.string.status_engine_vcpu, it) } ?: thread.name
+        PodroidListRow(
+            label = "$name · ${thread.tid}",
+            value = thread.percent?.let { "${it.roundToInt()}%" } ?: missing,
+            mono = true,
+        )
     }
 }

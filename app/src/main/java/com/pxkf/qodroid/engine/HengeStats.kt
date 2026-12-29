@@ -43,6 +43,9 @@ data class HengeStatsSnapshot(
     val fullFlushTotal: Long = 0L,
     val blocksHeld: Int = 0,
     val jitMb: Double = 0.0,
+    val jitCapacityMb: Int? = null,
+    val tbLookupHits: Long? = null,
+    val tbLookupMisses: Long? = null,
     val chainedPerSec: Double = 0.0,
     val ijcFillsPerSec: Double = 0.0,
     val ijcResetsPerSec: Double = 0.0,
@@ -83,6 +86,15 @@ data class HengeStatsSnapshot(
     val wakePerSec: Double? = null,
     val kickAllPerSec: Double? = null,
 ) {
+    /** Cumulative dispatcher lookup hit rate since this engine started. */
+    val tbLookupHitPercent: Double?
+        get() {
+            val hits = tbLookupHits ?: return null
+            val misses = tbLookupMisses ?: return null
+            val probes = hits.toDouble() + misses
+            return if (probes > 0) 100.0 * hits / probes else null
+        }
+
     /** Guest instructions per second, estimated from block entries. */
     val guestMips: Double? get() = guestInsnsPerSec?.div(1_000_000.0)
 
@@ -103,6 +115,9 @@ object HengeStatsParser {
             """blocks held (\d+) \(([0-9.]+) MB, (\d+) full flushes\), """ +
             """chained ([0-9.]+)/s ijc fills ([0-9.]+)K/s resets ([0-9.]+)/s, """ +
             """el(\d+) pc ([0-9a-f]+)""",
+    )
+    private val TB_LOOKUP = Regex(
+        """^tb-lookup: hits (\d+) misses (\d+) capacity-mib (\d+)$""",
     )
     private val REFILL = Regex(
         """refill: calls ([0-9.]+)K/s, early-reject ([0-9.]+)K/s, walks ([0-9.]+)K/s""",
@@ -144,6 +159,13 @@ object HengeStatsParser {
         val trimmed = line.trim()
         MAIN.find(trimmed)?.let { m -> return parseMain(m) }
         val base = current ?: return null
+        TB_LOOKUP.matchEntire(trimmed)?.let { m ->
+            return base.copy(
+                tbLookupHits = m.groupValues[1].toLongOrNull(),
+                tbLookupMisses = m.groupValues[2].toLongOrNull(),
+                jitCapacityMb = m.groupValues[3].toIntOrNull()?.takeIf { it > 0 },
+            )
+        }
         REFILL.find(trimmed)?.let { m ->
             return base.copy(
                 refillCallsPerSec = m.groupValues[1].dbl() * 1_000.0,
@@ -178,7 +200,7 @@ object HengeStatsParser {
         HOSTMEM.find(trimmed)?.let { m ->
             return base.copy(
                 hostRssMb = m.groupValues[1].dbl(),
-                hostAnonHugeMb = m.groupValues[2].dbl(),
+                hostAnonHugeMb = m.groupValues[2].takeIf { it.isNotEmpty() }?.dbl(),
                 minorFaultsPerSec = m.groupValues[3].dbl(),
                 majorFaultsPerSec = m.groupValues[4].dbl(),
             )

@@ -20,6 +20,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.pxkf.qodroid.engine.DesktopLabDisk
 import com.pxkf.qodroid.engine.EngineSelection
 import com.pxkf.qodroid.engine.LinuxBootMode
+import com.pxkf.qodroid.engine.QemuCpuPerformance
 import com.pxkf.qodroid.engine.VmArch
 import com.pxkf.qodroid.engine.VmMode
 import com.pxkf.qodroid.engine.avf.AvfCpuPolicy
@@ -107,18 +108,25 @@ class SettingsRepository @Inject constructor(
         val KEY_QEMU_SOUND_CARD        = stringPreferencesKey("qemu_sound_card")
         val KEY_QEMU_DISK_CACHE        = stringPreferencesKey("qemu_disk_cache")
         val KEY_QEMU_DISK_AIO          = stringPreferencesKey("qemu_disk_aio")
+        val KEY_QEMU_RAM_CACHE_MODE    = stringPreferencesKey("qemu_ram_cache_mode")
+        val KEY_QEMU_RAM_CACHE_MB      = intPreferencesKey("qemu_ram_cache_mb")
         val KEY_QEMU_DISK_DISCARD      = stringPreferencesKey("qemu_disk_discard")
         val KEY_QEMU_DISK_DETECT_ZEROES = stringPreferencesKey("qemu_disk_detect_zeroes")
         /** Low-latency I/O: make the disk iothread busy-poll briefly (poll-max-ns)
          *  after each I/O instead of sleeping, cutting the wakeup latency that
          *  dominates low-queue-depth random I/O. Costs CPU/heat, so default off. */
         val KEY_QEMU_IO_POLL            = booleanPreferencesKey("qemu_io_poll")
+        val KEY_QEMU_IO_WORKERS         = intPreferencesKey("qemu_io_workers")
+        val KEY_QEMU_NVME_IO_THREADS   = intPreferencesKey("qemu_nvme_io_threads")
         val KEY_QEMU_TPM2               = booleanPreferencesKey("qemu_tpm2")
         val KEY_QEMU_NIC_MODEL         = stringPreferencesKey("qemu_nic_model")
         val KEY_QEMU_VGA_MODEL         = stringPreferencesKey("qemu_vga_model")
         val KEY_QEMU_GPU_MODE          = stringPreferencesKey("qemu_gpu_mode")
+        /** App-side MEMFD AHardwareBuffer present; never a QEMU command-line arg. */
+        val KEY_QEMU_AHB_PRESENT       = booleanPreferencesKey("qemu_ahb_present")
         val KEY_QEMU_USB_CONTROLLER    = stringPreferencesKey("qemu_usb_controller")
         val KEY_QEMU_USB_TABLET        = booleanPreferencesKey("qemu_usb_tablet")
+        val KEY_QEMU_CPU_PERFORMANCE   = stringPreferencesKey("qemu_cpu_performance")
         val KEY_QEMU_TCG_THREAD        = stringPreferencesKey("qemu_tcg_thread")
         val KEY_QEMU_TB_SIZE_MB        = intPreferencesKey("qemu_tb_size_mb")
         val KEY_FTP_ENABLED            = booleanPreferencesKey("ftp_share_enabled")
@@ -128,6 +136,8 @@ class SettingsRepository @Inject constructor(
         private val KEY_HENGE_TIERED_JIT = booleanPreferencesKey("henge_tiered_jit")
         /** HengE counter interval in seconds: 0 = off, 1/2/5 = enabled. */
         val KEY_HENGE_STATS_INTERVAL   = intPreferencesKey("henge_stats_interval")
+        /** HengE JIT arena in MB: 0 = engine default (256), else an explicit size. */
+        val KEY_HENGE_JIT_MB           = intPreferencesKey("henge_jit_mb")
         /** Write the runtime parameter log (JSONL under files/diagnostics/perflog) while the VM runs. */
         val KEY_PERF_LOG_AUTOSTART     = booleanPreferencesKey("perf_log_autostart")
         /** New qcow2 images: sub-cluster allocation (4 KiB writes no longer write a 64 KiB cluster). */
@@ -382,11 +392,15 @@ class SettingsRepository @Inject constructor(
     // the host page cache that Windows boot's repeated small reads depend on.
     val qemuDiskCache        = pref(KEY_QEMU_DISK_CACHE, "writeback")
     val qemuDiskAio          = pref(KEY_QEMU_DISK_AIO, "threads")
+    val qemuRamCacheMode     = pref(KEY_QEMU_RAM_CACHE_MODE, "balanced")
+    val qemuRamCacheMb       = pref(KEY_QEMU_RAM_CACHE_MB, 1024)
     val qemuDiskDiscard      = pref(KEY_QEMU_DISK_DISCARD, "unmap")
     val qemuDiskDetectZeroes = pref(KEY_QEMU_DISK_DETECT_ZEROES, "unmap")
     /** Busy-poll the disk iothread briefly after I/O for lower random-I/O latency
      *  at the cost of CPU/heat. Default off. */
     val qemuIoPoll           = pref(KEY_QEMU_IO_POLL, false)
+    val qemuIoWorkers        = pref(KEY_QEMU_IO_WORKERS, 0)
+    val qemuNvmeIoThreads    = pref(KEY_QEMU_NVME_IO_THREADS)
     val qemuTpm2             = pref(KEY_QEMU_TPM2, false)
     /** Host sound card model, or "none". Backed by the vendored QEMU's AAudio
      *  backend, the only audio path an unprivileged Android app can reach. */
@@ -405,8 +419,10 @@ class SettingsRepository @Inject constructor(
     /** Display override: "auto" (arch×mode default), ramfb, virtio-gpu,
      *  ramfb+virtio-gpu, none, or an x86 VGA model (std/cirrus/vmware/qxl/virtio-vga). */
     val qemuGpuMode          = pref(KEY_QEMU_GPU_MODE, "auto")
+    val qemuAhbPresent       = pref(KEY_QEMU_AHB_PRESENT, true)
     val qemuUsbController    = pref(KEY_QEMU_USB_CONTROLLER, "qemu-xhci")
     val qemuUsbTablet        = pref(KEY_QEMU_USB_TABLET, true)
+    val qemuCpuPerformance = pref(KEY_QEMU_CPU_PERFORMANCE, QemuCpuPerformance.BALANCED.setting)
     val qemuTcgThread        = pref(KEY_QEMU_TCG_THREAD, "multi")
     val qemuTbSizeMb         = pref(KEY_QEMU_TB_SIZE_MB, 0)
     /**
@@ -433,6 +449,8 @@ class SettingsRepository @Inject constructor(
     internal val hengeTieredJit = pref(KEY_HENGE_TIERED_JIT)
     /** 0 keeps the engine counters off; 1/2/5 emits a stats block that often. */
     val hengeStatsInterval   = pref(KEY_HENGE_STATS_INTERVAL, 0)
+    /** 0 keeps the engine's 256 MB JIT arena; a value overrides `jit-mb`. */
+    val hengeJitMb           = pref(KEY_HENGE_JIT_MB, 0)
     val perfLogAutoStart     = pref(KEY_PERF_LOG_AUTOSTART, true)
     val qcow2ExtendedL2      = pref(KEY_QCOW2_EXTENDED_L2, true)
     val qcow2LazyRefcounts   = pref(KEY_QCOW2_LAZY_REFCOUNTS, false)
@@ -672,15 +690,21 @@ class SettingsRepository @Inject constructor(
     suspend fun setQemuSoundCard(value: String)          = set(KEY_QEMU_SOUND_CARD, value)
     suspend fun setQemuDiskCache(value: String)          = set(KEY_QEMU_DISK_CACHE, value)
     suspend fun setQemuDiskAio(value: String)            = set(KEY_QEMU_DISK_AIO, value)
+    suspend fun setQemuRamCacheMode(value: String)       = set(KEY_QEMU_RAM_CACHE_MODE, value)
+    suspend fun setQemuRamCacheMb(value: Int)            = set(KEY_QEMU_RAM_CACHE_MB, value.coerceIn(0, 4096))
     suspend fun setQemuDiskDiscard(value: String)        = set(KEY_QEMU_DISK_DISCARD, value)
     suspend fun setQemuDiskDetectZeroes(value: String)   = set(KEY_QEMU_DISK_DETECT_ZEROES, value)
     suspend fun setQemuIoPoll(value: Boolean)            = set(KEY_QEMU_IO_POLL, value)
+    suspend fun setQemuIoWorkers(value: Int)             = set(KEY_QEMU_IO_WORKERS, value)
+    suspend fun setQemuNvmeIoThreads(value: Int)         = set(KEY_QEMU_NVME_IO_THREADS, value)
     suspend fun setQemuTpm2(value: Boolean)              = set(KEY_QEMU_TPM2, value)
     suspend fun setQemuNicModel(value: String)           = set(KEY_QEMU_NIC_MODEL, value)
     suspend fun setQemuVgaModel(value: String)           = set(KEY_QEMU_VGA_MODEL, value)
     suspend fun setQemuGpuMode(value: String)             = set(KEY_QEMU_GPU_MODE, value)
+    suspend fun setQemuAhbPresent(value: Boolean)         = set(KEY_QEMU_AHB_PRESENT, value)
     suspend fun setQemuUsbController(value: String)      = set(KEY_QEMU_USB_CONTROLLER, value)
     suspend fun setQemuUsbTablet(value: Boolean)         = set(KEY_QEMU_USB_TABLET, value)
+    suspend fun setQemuCpuPerformance(mode: QemuCpuPerformance) = set(KEY_QEMU_CPU_PERFORMANCE, mode.setting)
     suspend fun setQemuTcgThread(value: String)          = set(KEY_QEMU_TCG_THREAD, value)
     suspend fun setFtpShareEnabled(value: Boolean)        = set(KEY_FTP_ENABLED, value)
     suspend fun setQemuDns(value: String)                 = set(KEY_QEMU_DNS, value)
@@ -688,6 +712,7 @@ class SettingsRepository @Inject constructor(
     suspend fun setQemuAccel(value: String)               = set(KEY_QEMU_ACCEL, value)
     internal suspend fun setHengeTieredJit(value: Boolean) = set(KEY_HENGE_TIERED_JIT, value)
     suspend fun setHengeStatsInterval(value: Int)        = set(KEY_HENGE_STATS_INTERVAL, value.coerceIn(0, 60))
+    suspend fun setHengeJitMb(value: Int)                = set(KEY_HENGE_JIT_MB, value.coerceIn(0, 2048))
     suspend fun setPerfLogAutoStart(value: Boolean)      = set(KEY_PERF_LOG_AUTOSTART, value)
     suspend fun setQcow2ExtendedL2(value: Boolean)       = set(KEY_QCOW2_EXTENDED_L2, value)
     suspend fun setQcow2LazyRefcounts(value: Boolean)    = set(KEY_QCOW2_LAZY_REFCOUNTS, value)
@@ -994,9 +1019,13 @@ class SettingsRepository @Inject constructor(
     suspend fun getQemuIsoInterfaceSnapshot()     = qemuIsoInterface.first()
     suspend fun getQemuDiskCacheSnapshot()        = qemuDiskCache.first()
     suspend fun getQemuDiskAioSnapshot()          = qemuDiskAio.first()
+    suspend fun getQemuRamCacheModeSnapshot()     = qemuRamCacheMode.first()
+    suspend fun getQemuRamCacheMbSnapshot()       = qemuRamCacheMb.first()
     suspend fun getQemuDiskDiscardSnapshot()      = qemuDiskDiscard.first()
     suspend fun getQemuDiskDetectZeroesSnapshot() = qemuDiskDetectZeroes.first()
     suspend fun getQemuIoPollSnapshot()           = qemuIoPoll.first()
+    suspend fun getQemuIoWorkersSnapshot()        = qemuIoWorkers.first()
+    suspend fun getQemuNvmeIoThreadsSnapshot()    = qemuNvmeIoThreads.first()
     suspend fun getQemuTpm2Snapshot()             = qemuTpm2.first()
     suspend fun getQemuSoundCardSnapshot()        = qemuSoundCard.first()
     suspend fun getQemuNicModelSnapshot()         = qemuNicModel.first()
@@ -1010,6 +1039,7 @@ class SettingsRepository @Inject constructor(
     suspend fun getQemuTimeSyncSnapshot()         = qemuTimeSync.first()
     suspend fun getQemuAccelSnapshot()            = qemuAccel.first()
     suspend fun getHengeStatsIntervalSnapshot()  = hengeStatsInterval.first()
+    suspend fun getHengeJitMbSnapshot()          = hengeJitMb.first()
     suspend fun getQemuTbSizeMbSnapshot()         = qemuTbSizeMb.first()
     suspend fun getQemuHighmemSnapshot()          = qemuHighmem.first()
     suspend fun getQemuVirtioFsSnapshot()         = qemuVirtioFs.first()

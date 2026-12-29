@@ -110,11 +110,11 @@ private val VALID_ACCELS = setOf("tcg", "henge")
  * Keys `qemu-set` understands. A whitelist rather than free-form DataStore
  * writes: a typo has to fail loudly instead of looking applied, and the VM
  * knobs are the only ones a benchmark/perf run needs to sweep.
- *  accel | cpu | cpus | ram | tb | tcgthread | cache | aio | discard |
+ *  accel | cpu | cpus | ram | tb | jit | tcgthread | cache | aio | discard |
  *  detectzeroes | diskif | diskif2 | bind | gpu | highmem | sound | x11fps | x11scale
  */
 internal val QEMU_SET_KEYS = setOf(
-    "accel", "cpu", "cpus", "ram", "tb", "tcgthread", "cache", "aio",
+    "accel", "cpu", "cpus", "ram", "tb", "jit", "tcgthread", "cache", "aio",
     "discard", "detectzeroes", "diskif", "diskif2", "isoif", "bind", "gpu", "highmem", "sound",
     "x11fps", "x11scale", "vmmode", "bootmode", "iopoll", "lowpower",
 )
@@ -371,6 +371,7 @@ class ControlProvider : ContentProvider() {
                 "cpus" -> repo.setVmCpus(value.toIntOrNull() ?: return "error bad-value cpus")
                 "ram" -> repo.setVmRamMb(value.toIntOrNull() ?: return "error bad-value ram")
                 "tb" -> repo.setQemuTbSizeMb(value.toIntOrNull() ?: return "error bad-value tb")
+                "jit" -> repo.setHengeJitMb(value.toIntOrNull() ?: return "error bad-value jit")
                 "tcgthread" -> repo.setQemuTcgThread(value)
                 "cache" -> repo.setQemuDiskCache(value)
                 "aio" -> repo.setQemuDiskAio(value)
@@ -410,6 +411,7 @@ class ControlProvider : ContentProvider() {
             append(" cpus=").append(repo.getVmCpusSnapshot())
             append(" ram=").append(repo.getVmRamMbSnapshot())
             append(" tb=").append(repo.getQemuTbSizeMbSnapshot())
+            append(" jit=").append(repo.getHengeJitMbSnapshot())
             append(" tcgthread=").append(repo.getQemuTcgThreadSnapshot())
             append(" cache=").append(repo.getQemuDiskCacheSnapshot())
             append(" aio=").append(repo.getQemuDiskAioSnapshot())

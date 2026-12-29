@@ -4,6 +4,7 @@
   Copyright (C) 2024-2026 Qodroid contributors
 -->
 <resources>
+    <string name="qemu_gpu_neptune_lab">Neptune GPU（实验，使用本机 VNC）</string>
     <string name="app_name">AuroraVM</string>
 
     <!-- VM Status -->
@@ -77,7 +78,7 @@
     <string name="vm_config_description">默认配置针对性能和电池进行了优化。随时可在设置中更改。</string>
     <string name="resources">资源</string>
     <string name="cpu_cores">CPU 核心数</string>
-    <string name="cpu_cores_hint">推荐 4 核：发热更低。8 核跑分更高，但发热大、会降频，流畅度反而不如 4 核。</string>
+    <string name="cpu_cores_current_max">vCPU · %1$d / 上限 %2$d 核</string>
     <string name="storage_grow_hint">存储空间可以稍后增大，但无法缩小。更大的存储空间将在虚拟机下次启动时生效。</string>
     <string name="ram_label">内存</string>
     <string name="network_label">网络</string>
@@ -556,6 +557,7 @@
     <string name="display">显示</string>
     <string name="show_extra_keys">显示扩展按键</string>
     <string name="show_mouse_buttons">显示鼠标按键</string>
+    <string name="x11_ahb_present">GPU AHB 上屏</string>
     <string name="x11_mouse_buttons">鼠标按键</string>
     <string name="x11_display_page">分辨率与渲染精度</string>
     <string name="x11_render_scale_match_only">渲染精度只在「跟随视口」模式下生效。</string>
@@ -938,6 +940,8 @@
     <string name="qemu_cpu_oryon_label">qcom-oryon（骁龙 8 Elite）</string>
     <string name="qemu_cpu_oryon_hint">自定义型号：guest 会显示 Snapdragon 8 Elite (Oryon)。执行基于 ARMv8.0（a57）基座，速度与 cortex-a57 相同——只改 guest 看到的型号，不提升性能。</string>
 <string name="qemu_display_device">显示设备</string>
+    <string name="qemu_ahb_present">GPU AHB 上屏（Direct）</string>
+    <string name="qemu_ahb_present_hint">使用 Android GPU 处理 MEMFD 扫描输出；ramfb 和 virtio-gpu 都可用，不转发 3D 命令。</string>
     <string name="qemu_gpu_auto_ramfb">auto（ramfb）</string>
     <string name="qemu_gpu_auto_virtio">auto（virtio-gpu）</string>
     <string name="alpine_backup_title">内置 Alpine 备份</string>
@@ -995,9 +999,19 @@
     <string name="qemu_iso_auto">按模式自动</string>
     <string name="qemu_disk_cache">缓存模式</string>
     <string name="qemu_disk_aio">AIO 模式</string>
+    <string name="qemu_ram_cache_mode">RAM 磁盘缓存</string>
+    <string name="qemu_ram_cache_size">RAM 缓存大小</string>
+    <string name="qemu_ram_cache_auto">自动</string>
+    <string name="qemu_ram_cache_off">关闭</string>
+    <string name="qemu_ram_cache_safe">安全（直写）</string>
+    <string name="qemu_ram_cache_balanced">均衡（读缓存 + 异步回写）</string>
+    <string name="qemu_ram_cache_high">高性能（大缓存 + 异步回写）</string>
     <string name="qemu_disk_discard">丢弃（Discard）</string>
     <string name="qemu_disk_detect_zeroes">零值检测</string>
     <string name="qemu_io_poll">低延迟 I/O（轮询）</string>
+    <string name="qemu_io_workers">每个 I/O 上下文的文件工作线程上限</string>
+    <string name="qemu_nvme_io_threads">NVMe I/O 线程数</string>
+    <string name="qemu_help_nvme_io_threads">适用于 HengE Windows 的 NVMe 系统盘。选 1 时，队列和块 I/O 共用一条线程。选 2 或 4 时，提交队列和完成队列由额外的一条独立线程处理。下次启动虚拟机时生效。</string>
     <string name="qemu_tpm2">TPM 2.0 设备</string>
     <string name="qemu_qcow2_extended_l2">QCOW2 子簇分配（新建镜像）</string>
     <string name="qemu_qcow2_lazy_refcounts">QCOW2 延迟引用计数（新建镜像）</string>
@@ -1023,10 +1037,12 @@
     <string name="qemu_accel_henge">henge（快速，仅 ARM64）</string>
     <string name="qemu_henge_tiered_jit">异步分层 JIT（实验）</string>
     <string name="qemu_henge_tiered_jit_hint">在后台优化热点代码。下次启动虚拟机时生效。</string>
-    <string name="qemu_bind_cores">绑定 CPU 核心</string>
+    <string name="qemu_henge_jit_mb">HengE JIT 缓存大小</string>
+    <string name="qemu_henge_jit_auto">自动</string>
+    <string name="qemu_bind_cores">Henge vCPU 大核分组</string>
     <string name="qemu_bind_cores_none">不绑定</string>
     <string name="qemu_bind_cores_big">选大核</string>
-    <string name="qemu_bind_cores_hint">勾选后，QEMU 及其 vCPU 线程只在这些核心上运行（下次启动虚拟机生效）。</string>
+    <string name="qemu_bind_cores_hint">选中的核心专供 Henge vCPU；网络、磁盘、显示和 QEMU 主循环使用其余在线核心（下次启动生效）。</string>
     <string name="qemu_bind_cores_row">cpu%1$d · %2$s GHz · capacity %3$d</string>
     <string name="qemu_bind_cores_row_nofreq">cpu%1$d · capacity %2$d</string>
 
@@ -1055,7 +1071,8 @@
     <string name="qemu_help_accel">客户机代码如何执行。\nhenge 是内置 ARM64→ARM64 引擎：最快，纯 CPU，无 GPU。\ntcg 是可移植的软件模拟（较慢）。\nx86_64 始终用 tcg。</string>
     <string name="qemu_help_tcg_thread">仅 TCG 有效——henge 下无效果。\nmulti 用多个宿主线程做翻译，通常更快。\nsingle 用单线程。</string>
     <string name="qemu_help_tb_size">仅 TCG 有效：翻译块 JIT 缓存的内存大小。\nAuto 随内存自动伸缩。\n更大对部分负载有帮助，但更占内存。</string>
-    <string name="qemu_help_bind_cores">把 QEMU 的 vCPU 线程绑定到指定宿主核心。\n不绑定则由系统决定。\n选大核绑定到最快的一簇核心，性能最佳。</string>
+    <string name="qemu_help_henge_jit_mb">HengE JIT 自己的缓存池，与 TCG 的 TB 缓存无关。\n加大后清空频率降低，但在内存紧张的手机上，多占的内存可能引发换页卡顿。\n自动即保持引擎默认的 256MB。</string>
+    <string name="qemu_help_bind_cores">Henge 会自动选择频率最高的宿主核心绑定 vCPU，并至少保留两个在线核心处理 QEMU 主循环、设备、I/O 和中断。</string>
     <string name="x11_input_hint">在此输入文本</string>
     <string name="x11_input_paste">粘贴</string>
     <string name="x11_input_clear">清空</string>
@@ -1066,4 +1083,29 @@
     <string name="runtime_accelerator">实测加速引擎</string>
     <string name="runtime_accelerator_mixed">检测到混合 vCPU 线程</string>
     <string name="runtime_accelerator_unknown">未验证 / 不可读取</string>
+    <string name="qemu_cpu_performance">CPU 性能模式</string>
+    <string name="qemu_cpu_performance_saver">节能模式</string>
+    <string name="qemu_cpu_performance_balanced">均衡模式</string>
+    <string name="qemu_cpu_performance_high">高性能模式</string>
+    <string name="qemu_cpu_performance_extreme">极致性能模式</string>
+    <string name="qemu_cpu_performance_henge_hint">下次启动时应用 HengE vCPU 调度和自动 JIT 缓存策略。系统可根据温控状态降低性能请求。</string>
+    <string name="qemu_cpu_performance_tcg_hint">下次启动时应用 TCG 翻译缓存自动配置。</string>
+    <string name="status_cpu_thermal">Android 系统热状态</string>
+    <string name="status_cpu_thermal_none">正常</string>
+    <string name="status_cpu_thermal_light">轻度</string>
+    <string name="status_cpu_thermal_moderate">中度</string>
+    <string name="status_cpu_thermal_severe">重度</string>
+    <string name="status_cpu_thermal_critical">临界</string>
+    <string name="status_cpu_thermal_emergency">紧急</string>
+    <string name="status_cpu_thermal_shutdown">关机保护</string>
+    <string name="status_cpu_recommended_vcpus">建议 vCPU 数量</string>
+    <string name="status_cpu_frequency">宿主机各核频率</string>
+    <string name="status_cpu_prime">超大核</string>
+    <string name="status_cpu_performance">性能核</string>
+    <string name="status_cpu_efficiency">能效核</string>
+    <string name="status_cpu_core_label">CPU %1$d · %2$s</string>
+    <string name="status_cpu_core_frequency">实际 %1$s / 上限 %2$s</string>
+    <string name="status_cpu_core_capacity">Capacity %1$s · 策略频率 %2$s</string>
+    <string name="status_cpu_thread_usage">QEMU 线程占用 · 宿主机单核为 100%</string>
+    <string name="status_cpu_tb_hit">HengE 分派器 TB 缓存命中率</string>
 </resources>

@@ -225,6 +225,9 @@ object VncClient {
                     requireInBounds(x, y, w, h, stride, targetArgb.size)
                     val needed = w * 4
                     val rowPixels = rowBuf?.takeIf { it.size >= needed } ?: ByteArray(needed).also { rowBuf = it }
+                    val rowInts = java.nio.ByteBuffer.wrap(rowPixels, 0, needed)
+                        .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                        .asIntBuffer()
                     for (row in 0 until h) {
                         din.readFully(rowPixels, 0, needed)
                         val base = (y + row) * stride + x
@@ -233,10 +236,8 @@ object VncClient {
                         // 16, G shift 8, B shift 0); no per-byte masking needed.
                         // OR-ing 0xFF000000 forces alpha to 0xFF regardless of the
                         // padding byte X, matching the old per-byte loop exactly.
-                        java.nio.ByteBuffer.wrap(rowPixels, 0, needed)
-                            .order(java.nio.ByteOrder.LITTLE_ENDIAN)
-                            .asIntBuffer()
-                            .get(targetArgb, base, w)
+                        rowInts.position(0)
+                        rowInts.get(targetArgb, base, w)
                         for (col in base until base + w) targetArgb[col] = targetArgb[col] or (0xFF shl 24)
                     }
                     damage.add(VncRect(x, y, w, h))

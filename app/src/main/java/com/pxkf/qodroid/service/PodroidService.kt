@@ -549,6 +549,8 @@ class PodroidService : Service() {
                         isoInterface = settingsRepository.getQemuIsoInterfaceSnapshot(),
                         diskCache = settingsRepository.getQemuDiskCacheSnapshot(),
                         diskAio = settingsRepository.getQemuDiskAioSnapshot(),
+                        ramCacheMode = settingsRepository.getQemuRamCacheModeSnapshot(),
+                        ramCacheMb = settingsRepository.getQemuRamCacheMbSnapshot(),
                         diskDiscard = settingsRepository.getQemuDiskDiscardSnapshot(),
                         diskDetectZeroes = settingsRepository.getQemuDiskDetectZeroesSnapshot(),
                         secondDiskPath = settingsRepository.getSecondDiskPathSnapshot(),
@@ -564,10 +566,13 @@ class PodroidService : Service() {
                         qemuTimeSync = settingsRepository.getQemuTimeSyncSnapshot(),
                         qemuAccel = settingsRepository.getQemuAccelSnapshot(),
                         hengeStatsSeconds = settingsRepository.getHengeStatsIntervalSnapshot(),
+                        hengeJitMb = settingsRepository.getHengeJitMbSnapshot(),
                         highmem = settingsRepository.getQemuHighmemSnapshot(),
                         soundCard = settingsRepository.getQemuSoundCardSnapshot(),
                         bindCores = settingsRepository.getQemuBindCoresSnapshot(),
                         ioPollEnabled = settingsRepository.getQemuIoPollSnapshot(),
+                        ioWorkers = settingsRepository.getQemuIoWorkersSnapshot(),
+                        nvmeIoThreads = settingsRepository.getQemuNvmeIoThreadsSnapshot(),
                     )
                     serviceScope.launch { observeStateForHostBridge() }
                     serviceScope.launch { observeVncStatus() }

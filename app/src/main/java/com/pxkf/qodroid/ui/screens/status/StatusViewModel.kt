@@ -3,6 +3,8 @@ package com.pxkf.qodroid.ui.screens.status
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.os.PowerManager
 import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -24,6 +26,8 @@ import com.pxkf.qodroid.util.HostMetrics
 import com.pxkf.qodroid.util.HostMetricsSnapshot
 import com.pxkf.qodroid.util.NetworkUtils
 import com.pxkf.qodroid.util.PerformanceDiagnostics
+import com.pxkf.qodroid.util.QemuCpuTopology
+import com.pxkf.qodroid.util.QemuThreadSampler
 import com.pxkf.qodroid.util.UptimeFormatter
 import com.pxkf.qodroid.util.VmLoadSampler
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -34,6 +38,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
@@ -111,6 +117,33 @@ class StatusViewModel @Inject constructor(
     private val _diagnostics = MutableStateFlow<DiagnosticsSample?>(null)
     private val _cpuTempC = MutableStateFlow<Float?>(null)
     private val _runtimeAccelerator = MutableStateFlow(RuntimeAccelerator.UNKNOWN)
+    internal data class CpuDetails(
+        val cores: List<QemuCpuTopology.Core> = emptyList(),
+        val threads: List<QemuThreadSampler.Usage>? = null,
+        val thermalStatus: Int? = null,
+        val recommendedVcpus: Int? = null,
+    )
+
+    internal val cpuDetails = flow {
+        val sampler = QemuThreadSampler()
+        val power = context.getSystemService(PowerManager::class.java)
+        while (true) {
+            val cores = QemuCpuTopology.sample()
+            val thermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                runCatching { power?.currentThermalStatus }.getOrNull()
+            } else {
+                null
+            }
+            emit(CpuDetails(
+                cores,
+                sampler.sample(engine.emulatorPid().takeIf { engine.backendIdFlow.value == "qemu" }),
+                thermal,
+                QemuCpuTopology.recommendedVcpus(cores, QemuCpuTopology.availableCores()),
+            ))
+            delay(2_000)
+        }
+    }.flowOn(Dispatchers.IO).stateIn(viewModelScope, SharingStarted.WhileSubscribed(), CpuDetails())
+
     private val loadSampler = VmLoadSampler()
     private val perfSampler = PerformanceDiagnostics()
     /** Latest VM CPU share of its own vCPU budget, fed into the diagnostics sampler. */
