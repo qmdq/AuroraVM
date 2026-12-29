@@ -23,6 +23,18 @@ The default engine is **henge**, an ARM64→ARM64 accelerator that translates gu
 
 </div>
 
+## AuroraVM on a Meizu 21
+
+Windows 11 ARM64 running with Neptune GPU acceleration. The screenshots compare the lock screen before and after the rendering fix and show Task Manager after the fix.
+
+| Before | After |
+| --- | --- |
+| ![White artifacts cover the lock-screen clock](docs/benchmarks/neptune-turnip-lock-before.png) | ![The lock-screen clock and date are visible](docs/benchmarks/neptune-turnip-lock-after.png) |
+
+![Windows 11 ARM64 Task Manager showing QEMU NVMe and VirtIO GPU](docs/benchmarks/neptune-turnip-taskmgr.png)
+
+[GPU test report](docs/benchmarks/2026-12-29-neptune-turnip-mask.md) · [QEMU source pin, Henge submodule, and build instructions](docs/AURORAVM_DEVELOPMENT.md#build-separately) · [AuroraVM QEMU patches](build-tools/aurorajit/)
+
 ## Screenshots
 
 <table>

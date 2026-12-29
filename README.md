@@ -23,6 +23,18 @@ Qodroid 是 [ExTV/Podroid](https://github.com/ExTV/Podroid) 的修改版（GPL v
 
 </div>
 
+## AuroraVM 真机实测
+
+在魅族 21 上运行 Windows 11 ARM64。以下截图展示 Neptune GPU 加速下的锁屏遮罩修复对比，以及修复后的任务管理器。
+
+| 修复前 | 修复后 |
+| --- | --- |
+| ![锁屏时间被白块遮盖](docs/benchmarks/neptune-turnip-lock-before.png) | ![锁屏时间和日期完整显示](docs/benchmarks/neptune-turnip-lock-after.png) |
+
+![Windows 11 ARM64 任务管理器显示 QEMU NVMe 和 VirtIO GPU](docs/benchmarks/neptune-turnip-taskmgr.png)
+
+[GPU 测试报告](docs/benchmarks/2026-12-29-neptune-turnip-mask.md) · [QEMU 上游版本、Henge 子模块与构建方法](docs/AURORAVM_DEVELOPMENT.md#build-separately) · [AuroraVM QEMU 补丁](build-tools/aurorajit/)
+
 ## 界面预览
 
 <table>
