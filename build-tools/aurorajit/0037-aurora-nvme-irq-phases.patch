@@ -1,0 +1,237 @@
+--- a/include/hw/intc/arm_gicv3_common.h
++++ b/include/hw/intc/arm_gicv3_common.h
+@@ -136,6 +136,7 @@
+ 
+     /* Host-only profiling token: trace ID in high bits, LPI ID in low 16. */
+     uint64_t aurora_lpi_sample;
++    uint64_t aurora_irq_ready_tag;
+ 
+     /* Redistributor */
+     uint32_t level;                  /* Current IRQ level */
+--- a/include/qemu/aurora-nvme-trace.h
++++ b/include/qemu/aurora-nvme-trace.h
+@@ -5,4 +5,6 @@
+ #ifndef QEMU_AURORA_NVME_TRACE_H
+ #define QEMU_AURORA_NVME_TRACE_H
+ extern _Thread_local uint64_t aurora_nvme_irq_trace_id;
++extern _Thread_local uint64_t aurora_iar_bql_start_ns;
++extern _Thread_local uint64_t aurora_iar_bql_end_ns;
+ #endif
+--- a/util/qemu-timer.c
++++ b/util/qemu-timer.c
+@@ -38,6 +38,8 @@
+ #endif
+ 
+ _Thread_local uint64_t aurora_nvme_irq_trace_id;
++_Thread_local uint64_t aurora_iar_bql_start_ns;
++_Thread_local uint64_t aurora_iar_bql_end_ns;
+ 
+ #ifdef CONFIG_PPOLL
+ #include <poll.h>
+--- a/hw/intc/arm_gicv3_cpuif.c
++++ b/hw/intc/arm_gicv3_cpuif.c
+@@ -17,6 +17,7 @@
+ #include "qemu/log.h"
+ #include "qemu/main-loop.h"
+ #include "qemu/timer.h"
++#include "qemu/aurora-nvme-trace.h"
+ #include "qapi/error.h"
+ #include "trace.h"
+ #include "gicv3_internal.h"
+@@ -1253,9 +1254,27 @@
+             last_fiq[ci] = fiqlevel;
+         }
+     }
++    uint64_t line_tag = 0;
++    uint64_t line_ns = 0;
++
++    if (trace_event_get_state(TRACE_AURORA_NVME_IRQ_LINE)) {
++        line_tag = irqlevel ? qatomic_read(&cs->aurora_lpi_sample) : 0;
++        if ((uint16_t)line_tag != cs->hppi.irq) {
++            line_tag = 0;
++        }
++        if (line_tag != qatomic_read(&cs->aurora_irq_ready_tag)) {
++            line_ns = line_tag ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
++            qatomic_set(&cs->aurora_irq_ready_tag, line_tag);
++        }
++    }
++
+     qemu_set_irq(cs->parent_fiq, fiqlevel);
+     qemu_set_irq(cs->parent_irq, irqlevel);
+     qemu_set_irq(cs->parent_nmi, nmilevel);
++    if (line_ns) {
++        trace_aurora_nvme_irq_line(line_tag >> 16, gicv3_redist_affid(cs),
++                                   (uint16_t)line_tag, line_ns);
++    }
+     /* 诊断：parked CPU 有 pending 但线被压住（hppi 非空、irq/fiq 都为 0）——
+        区分"GICv3 cpuif 门"与"park 谓词/唤醒"两半。HENGE_PARKED_TRACE=1 时打。 */
+     if (getenv("HENGE_PARKED_TRACE") && cs->cpu && cs->cpu->halted &&
+@@ -1523,6 +1542,11 @@
+                 trace_aurora_nvme_irq_iar(tag >> 16, gicv3_redist_affid(cs),
+                                           intid, iar_ns,
+                                           qemu_clock_get_ns(QEMU_CLOCK_REALTIME));
++                if (aurora_iar_bql_start_ns) {
++                    trace_aurora_nvme_irq_bql(tag >> 16, gicv3_redist_affid(cs),
++                                               intid, aurora_iar_bql_start_ns,
++                                               aurora_iar_bql_end_ns);
++                }
+             }
+         }
+     }
+--- a/hw/intc/trace-events
++++ b/hw/intc/trace-events
+@@ -132,6 +132,8 @@
+ gicv3_icc_iar1_read(uint32_t cpu, uint64_t val) "GICv3 ICC_IAR1 read cpu 0x%x value 0x%" PRIx64
+ aurora_nvme_irq_pending(uint64_t id, uint32_t cpu, uint32_t irq, uint64_t pending_ns) "id %"PRIu64" cpu %u irq %u pending_ns %"PRIu64
+ aurora_nvme_irq_iar(uint64_t id, uint32_t cpu, uint32_t irq, uint64_t iar_ns, uint64_t done_ns) "id %"PRIu64" cpu %u irq %u iar_ns %"PRIu64" done_ns %"PRIu64
++aurora_nvme_irq_line(uint64_t id, uint32_t cpu, uint32_t irq, uint64_t line_ns) "id %"PRIu64" cpu %u irq %u line_ns %"PRIu64
++aurora_nvme_irq_bql(uint64_t id, uint32_t cpu, uint32_t irq, uint64_t bql_start_ns, uint64_t bql_end_ns) "id %"PRIu64" cpu %u irq %u bql_start_ns %"PRIu64" bql_end_ns %"PRIu64
+ gicv3_icc_nmiar1_read(uint32_t cpu, uint64_t val) "GICv3 ICC_NMIAR1 read cpu 0x%x value 0x%" PRIx64
+ gicv3_icc_eoir_write(int grp, uint32_t cpu, uint64_t val) "GICv3 ICC_EOIR%d write cpu 0x%x value 0x%" PRIx64
+ gicv3_icc_hppir0_read(uint32_t cpu, uint64_t val) "GICv3 ICC_HPPIR0 read cpu 0x%x value 0x%" PRIx64
+--- a/accel/henge/trace-events
++++ b/accel/henge/trace-events
+@@ -9,6 +9,7 @@
+ # so all addresses are declared as uint64_t and cast at the call site.
+ 
+ hv_accel_init(uint64_t jit_bytes, uint32_t ncpus) "jit_bytes=%" PRIu64 " ncpus=%u"
++aurora_nvme_irq_entry(uint64_t id, unsigned int cpu, uint32_t irq, uint64_t seen_ns, uint64_t entry_ns, bool masked) "id %"PRIu64" cpu_index %u irq %u seen_ns %"PRIu64" entry_ns %"PRIu64" masked %d"
+ hv_vcpu_thread_start(uint32_t cpu_index, uint64_t pc) "cpu=%u pc=0x%" PRIx64
+ hv_vcpu_exit(uint32_t cpu_index, int code, uint64_t pc) "cpu=%u code=%d pc=0x%" PRIx64
+ hv_mem_add(uint64_t pa, uint64_t size, void *host, int readonly) "pa=0x%" PRIx64 " size=%" PRIu64 " host=%p ro=%d"
+--- a/accel/henge/engine/core/machine.h
++++ b/accel/henge/engine/core/machine.h
+@@ -445,6 +445,7 @@
+      * block the kick causes.  Return 1 for asserted, 0 for not.
+      */
+     int (*irq_line_get)(void *ctx, unsigned cpu_index, int fiq);
++    void (*irq_observe)(unsigned cpu_index, int taking);
+     /* Opaque to the engine: the host's way back from cpu_index to its own CPU
+      * object.  Passed straight through to irq_line_get. */
+     void *irq_line_ctx;
+--- a/accel/henge/engine/core/exception.c
++++ b/accel/henge/engine/core/exception.c
+@@ -321,6 +321,9 @@
+         hv_take_exception(cpu, HV_EXC_FIQ, 0, 0, 0, cpu->pc);
+         return 1;
+     }
++    if (l0 && m->irq_observe) {
++        m->irq_observe(cpu->index, !(cpu->daif & HV_PSTATE_I));
++    }
+     if (l0 && !(cpu->daif & HV_PSTATE_I)) {
+         if (m->trace_irq_decisions)
+             hv_irqtrace(cpu, HV_IT_DECIDE, cpu->pc, cpu->daif, line, 1);
+--- a/include/system/henge-engine.h
++++ b/include/system/henge-engine.h
+@@ -338,6 +338,7 @@
+  * Passing NULL restores the engine's own level bytes, which is what a
+  * standalone (no-QEMU) build uses.
+  */
++void hv_engine_set_irq_observer(HvMachine *m, void (*observe)(unsigned, int));
+ void hv_engine_set_irq_hook(HvMachine *m,
+                             int (*fn)(void *ctx, unsigned cpu_index, int fiq),
+                             void *ctx);
+--- a/accel/henge/henge-engine.c
++++ b/accel/henge/henge-engine.c
+@@ -449,6 +449,11 @@
+     m->irq_line_ctx = ctx;
+ }
+ 
++void hv_engine_set_irq_observer(HvMachine *m, void (*observe)(unsigned, int))
++{
++    m->irq_observe = observe;
++}
++
+ void hv_engine_set_external(HvMachine *m, int sysreg)
+ {
+     if (!m) {
+--- a/accel/henge/henge-accel-ops.c
++++ b/accel/henge/henge-accel-ops.c
+@@ -26,6 +26,9 @@
+ #include "qemu/main-loop.h"
+ #include "qemu/guest-random.h"
+ #include "qemu/timer.h"
++#include "qemu/aurora-nvme-trace.h"
++#include "hw/intc/arm_gicv3_common.h"
++#include "trace/trace-accel_henge.h"
+ #include "qemu/thread.h"
+ #include "accel/accel-cpu-ops.h"
+ #include "system/cpus.h"
+@@ -57,6 +60,39 @@
+  */
+ #define HENGE_SEAM_MAX_VCPUS 8
+ static CPUState *henge_seam_cs[HENGE_SEAM_MAX_VCPUS];
++
++static uint64_t henge_irq_trace_tag(CPUState *cs)
++{
++    GICv3CPUState *gic = ARM_CPU(cs)->env.gicv3state;
++    return gic ? qatomic_read(&gic->aurora_irq_ready_tag) : 0;
++}
++
++static void henge_irq_observe(unsigned cpu_index, int taking)
++{
++    static _Thread_local uint64_t seen_tag, seen_ns;
++    static _Thread_local bool saw_masked;
++    CPUState *cs;
++    uint64_t tag, now;
++
++    if (cpu_index >= HENGE_SEAM_MAX_VCPUS) {
++        return;
++    }
++    cs = qatomic_read(&henge_seam_cs[cpu_index]);
++    tag = cs ? henge_irq_trace_tag(cs) : 0;
++    if (!tag || (tag == seen_tag && !taking)) {
++        return;
++    }
++    now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++    if (tag != seen_tag) {
++        seen_tag = tag;
++        seen_ns = now;
++        saw_masked = !taking;
++    }
++    if (taking) {
++        trace_aurora_nvme_irq_entry(tag >> 16, cpu_index, (uint16_t)tag,
++                                    seen_ns, now, saw_masked);
++    }
++}
+ 
+ /*
+  * The interrupt level, from the owner.  See machine.h irq_line_get for the full
+@@ -660,6 +696,7 @@
+     HvCpu *cpu;
+     /* Debug knobs are immutable for the lifetime of this QEMU process. */
+     const bool measure_cost = getenv("HENGE_COST") != NULL;
++    const bool measure_irq = trace_event_get_state(TRACE_AURORA_NVME_IRQ_ENTRY);
+     const bool wake_stats = getenv("HENGE_WAKE_STATS") != NULL;
+     const bool park_stats = getenv("HENGE_PARK_STATS") != NULL;
+     const bool auth_trace = getenv("HENGE_AUTH_TRACE") != NULL;
+@@ -1054,9 +1091,19 @@
+                         else icls = 7;
+                     }
+                 }
++                bool sample_irq = measure_irq && henge_irq_trace_tag(cs);
++                if (sample_irq) {
++                    aurora_iar_bql_start_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++                }
+                 bql_lock();
+                 int64_t t_post_bql = measure_cost ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
++                if (sample_irq) {
++                    aurora_iar_bql_end_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++                }
+                 henge_service_external_exit(cs, cpu, r);
++                if (sample_irq) {
++                    aurora_iar_bql_start_ns = 0;
++                }
+                 int64_t t_post_svc = measure_cost ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
+                 /*
+                  * Service stays, copy goes.  An ICC_EOIR1 write here really
+@@ -1228,6 +1275,9 @@
+      */
+     henge_engine_register_cpu(henge_accel_machine(), cpu, cs);
+     hv_engine_set_irq_hook(henge_accel_machine(), henge_irq_line_get, NULL);
++    if (cs->cpu_index == 0 && trace_event_get_state(TRACE_AURORA_NVME_IRQ_ENTRY)) {
++        hv_engine_set_irq_observer(henge_accel_machine(), henge_irq_observe);
++    }
+ 
+     snprintf(thread_name, VCPU_THREAD_NAME_SIZE, "CPU %d/Henge", cs->cpu_index);
+     qemu_thread_create(cs->thread, thread_name, henge_cpu_thread_fn, cs,
