@@ -1,0 +1,14 @@
+diff --git a/accel/henge/engine/core/machine.h b/accel/henge/engine/core/machine.h
+--- a/accel/henge/engine/core/machine.h
++++ b/accel/henge/engine/core/machine.h
+@@ -93,7 +93,9 @@
+ #define HV_BLOCK_SPX   4u        /* EL1 with SPSel = 1 (SP_EL1 in use, SP_EL0 banked) */
+ #define HV_BLOCK_PAN   8u        /* EL1 with PSTATE.PAN set (selects TLB table 2) */
+ 
+-#define HV_MAX_RAM 8
++/* Neptune maps multiple GPU blobs concurrently alongside RAM and flash.
++ * Keep the array fixed so cached HvRam pointers remain stable. */
++#define HV_MAX_RAM 64
+ #define HV_MAX_MMIO 48
+ #define HV_BLOCK_HASH (1 << 21) /* one bucket per block: chains are walked on every front-cache miss */
+ #define HV_JC_BITS 16
