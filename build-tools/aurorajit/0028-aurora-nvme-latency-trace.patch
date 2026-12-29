@@ -13,8 +13,8 @@
          }
  
 +        /* How long the command took end to end: the device and block layer
-+           (dev_us), and the extra wait for this completion-queue BH (the
-+           rest of post_us). Both only when the trace event is enabled. */
++           (dev_ns), and the extra wait for this completion-queue BH (the
++           rest of post_ns). Both only when the trace event is enabled. */
 +        if (trace_event_get_state(TRACE_PCI_NVME_IO_LATENCY) && req->submit_ns) {
 +            uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
 +
@@ -101,7 +101,7 @@
  pci_nvme_write(uint16_t cid, const char *verb, uint32_t nsid, uint32_t nlb, uint64_t count, uint64_t lba) "cid %"PRIu16" opname '%s' nsid %"PRIu32" nlb %"PRIu32" count %"PRIu64" lba 0x%"PRIx64""
  pci_nvme_rw_cb(uint16_t cid, const char *blkname) "cid %"PRIu16" blk '%s'"
 +pci_nvme_sq_latency(uint16_t sqid, uint64_t usec) "sqid %"PRIu16" doorbell->process %"PRIu64" us"
-+pci_nvme_io_latency(uint16_t cqid, uint8_t opcode, uint64_t dev_us, uint64_t post_us) "cqid %"PRIu16" opcode 0x%"PRIx8" submit->complete %"PRIu64" us, submit->cqe %"PRIu64" us"
++pci_nvme_io_latency(uint16_t cqid, uint8_t opcode, uint64_t dev_ns, uint64_t post_ns) "cqid %"PRIu16" opcode 0x%"PRIx8" submit->complete %"PRIu64" ns, submit->cqe %"PRIu64" ns"
  pci_nvme_misc_cb(uint16_t cid) "cid %"PRIu16""
  pci_nvme_dif_rw(uint8_t pract, uint8_t prinfo) "pract 0x%"PRIx8" prinfo 0x%"PRIx8""
  pci_nvme_dif_rw_cb(uint16_t cid, const char *blkname) "cid %"PRIu16" blk '%s'"
