@@ -1,0 +1,225 @@
+diff --git a/hw/display/virtio-gpu-rutabaga.c b/hw/display/virtio-gpu-rutabaga.c
+--- a/hw/display/virtio-gpu-rutabaga.c
++++ b/hw/display/virtio-gpu-rutabaga.c
+@@ -8,10 +8,15 @@
+ #include "hw/virtio/virtio.h"
+ #include "hw/virtio/virtio-gpu.h"
+ #include "hw/virtio/virtio-gpu-pixman.h"
++#include "hw/virtio/virtio-gpu-bswap.h"
+ #include "hw/virtio/virtio-iommu.h"
+ #include "migration/blocker.h"
+ 
+ #include <glib/gmem.h>
++#include <linux/dma-buf.h>
++#include <poll.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
+ #include <rutabaga_gfx/rutabaga_gfx_ffi.h>
+ 
+ #define CHECK(condition, cmd)                                                 \
+@@ -168,6 +173,16 @@
+     if (res->image) {
+         pixman_image_unref(res->image);
+     }
++    if (res->blob) {
++        munmap(res->blob, res->blob_size);
++        close(res->dmabuf_fd);
++    }
++    for (uint32_t i = 0; i < VIRTIO_GPU_BASE(g)->conf.max_outputs; i++) {
++        struct virtio_gpu_scanout *scanout = &VIRTIO_GPU_BASE(g)->scanout[i];
++        if (scanout->resource_id == res->resource_id) {
++            scanout->resource_id = 0;
++        }
++    }
+ 
+     QTAILQ_REMOVE(&g->reslist, res, next);
+     g_free(res);
+@@ -231,6 +246,144 @@
+ 
+     result = rutabaga_context_destroy(vr->rutabaga, cd.hdr.ctx_id);
+     CHECK(!result, cmd);
++}
++
++/* A Neptune primary is a linear DMA-BUF. Copy it into a QEMU-owned
++ * surface so software display clients never retain guest resource mappings. */
++static bool rutabaga_sync_read(int fd, uint64_t phase)
++{
++    struct dma_buf_sync sync = { .flags = phase | DMA_BUF_SYNC_READ };
++    int ret;
++
++    do {
++        ret = ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
++    } while (ret < 0 && errno == EINTR);
++    return ret == 0;
++}
++
++static bool rutabaga_copy_scanout_blob(struct virtio_gpu_scanout *scanout,
++                                       struct virtio_gpu_simple_resource *res)
++{
++    struct pollfd writer = { .fd = res->dmabuf_fd, .events = POLLIN };
++    DisplaySurface *surface = qemu_console_surface(scanout->con);
++    pixman_image_t *source;
++    bool replace = !scanout->ds || !surface ||
++                   surface_width(surface) != scanout->width ||
++                   surface_height(surface) != scanout->height;
++
++    /* Wait for implicit writers before CPU access. Preserve the last
++     * frame on timeout, without blocking the display loop indefinitely. */
++    int ready = poll(&writer, 1, 33);
++    if (!ready || (ready < 0 && errno == EINTR)) {
++        return true;
++    }
++    if (ready < 0 || !(writer.revents & POLLIN) ||
++        (writer.revents & (POLLERR | POLLHUP | POLLNVAL))) {
++        return false;
++    }
++
++    source = pixman_image_create_bits(scanout->fb.format,
++                                     scanout->width, scanout->height,
++                                     res->blob + scanout->fb.offset,
++                                     scanout->fb.stride);
++    if (!source) {
++        return false;
++    }
++    if (!rutabaga_sync_read(res->dmabuf_fd, DMA_BUF_SYNC_START)) {
++        pixman_image_unref(source);
++        return false;
++    }
++
++    if (replace) {
++        surface = qemu_create_displaysurface(scanout->width, scanout->height);
++    }
++    pixman_image_composite32(PIXMAN_OP_SRC, source, NULL, surface->image,
++                             0, 0, 0, 0, 0, 0, scanout->width, scanout->height);
++    pixman_image_unref(source);
++
++    if (!rutabaga_sync_read(res->dmabuf_fd, DMA_BUF_SYNC_END)) {
++        if (replace) {
++            qemu_free_displaysurface(surface);
++        }
++        return false;
++    }
++    if (replace) {
++        scanout->ds = surface;
++        qemu_console_set_surface(scanout->con, surface);
++    }
++    qemu_console_update_full(scanout->con);
++    return true;
++}
++
++static void
++rutabaga_cmd_set_scanout_blob(VirtIOGPU *g, struct virtio_gpu_ctrl_command *cmd)
++{
++    struct virtio_gpu_set_scanout_blob ss;
++    VirtIOGPUBase *vb = VIRTIO_GPU_BASE(g);
++    VirtIOGPURutabaga *vr = VIRTIO_GPU_RUTABAGA(g);
++    struct virtio_gpu_simple_resource *res;
++    struct virtio_gpu_scanout *scanout;
++    struct virtio_gpu_framebuffer fb;
++
++    VIRTIO_GPU_FILL_CMD(ss);
++    virtio_gpu_scanout_blob_bswap(&ss);
++    trace_virtio_gpu_cmd_set_scanout_blob(ss.scanout_id, ss.resource_id,
++                                          ss.r.width, ss.r.height, ss.r.x,
++                                          ss.r.y);
++    CHECK(ss.scanout_id < vb->conf.max_outputs, cmd);
++    scanout = &vb->scanout[ss.scanout_id];
++    if (!ss.resource_id) {
++        scanout->resource_id = 0;
++        scanout->ds = NULL;
++        qemu_console_set_surface(scanout->con, NULL);
++        return;
++    }
++    if (vr->headless) {
++        return;
++    }
++
++    res = virtio_gpu_find_resource(g, ss.resource_id);
++    CHECK(res && res->blob_size && res->blob_size <= g->conf_max_hostmem, cmd);
++    if (!virtio_gpu_check_scanout_bounds(ss.scanout_id, ss.resource_id,
++                                         ss.width, ss.height, &ss.r,
++                                         &cmd->error)) {
++        return;
++    }
++    CHECK(virtio_gpu_scanout_blob_to_fb(&fb, &ss, res->blob_size), cmd);
++    CHECK(!(fb.stride % sizeof(uint32_t)) &&
++          !(fb.offset % sizeof(uint32_t)), cmd);
++
++    if (!res->blob) {
++        struct rutabaga_handle handle;
++        int fd;
++        off_t size;
++        void *mapping;
++        CHECK(!rutabaga_resource_export_blob(vr->rutabaga, res->resource_id,
++                                              &handle), cmd);
++        fd = handle.os_handle;
++        size = lseek(fd, 0, SEEK_END);
++        if (handle.handle_type != RUTABAGA_HANDLE_TYPE_MEM_DMABUF ||
++            size < 0 || (uint64_t)size < res->blob_size) {
++            close(fd);
++            cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
++            return;
++        }
++        mapping = mmap(NULL, res->blob_size, PROT_READ, MAP_SHARED, fd, 0);
++        if (mapping == MAP_FAILED) {
++            close(fd);
++            cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
++            return;
++        }
++        res->blob = mapping;
++        res->dmabuf_fd = fd;
++    }
++
++    scanout->fb = fb;
++    scanout->width = ss.r.width;
++    scanout->height = ss.r.height;
++    scanout->resource_id = res->resource_id;
++    vb->enable = 1;
++    CHECK(rutabaga_copy_scanout_blob(scanout, res), cmd);
+ }
+ 
+ static void
+@@ -259,7 +412,14 @@
+ 
+     for (i = 0; i < vb->conf.max_outputs; i++) {
+         scanout = &vb->scanout[i];
+-        if (i == res->scanout_bitmask) {
++        if (scanout->resource_id != res->resource_id) {
++            continue;
++        }
++        if (res->blob_size) {
++            CHECK(res->blob && rutabaga_copy_scanout_blob(scanout, res), cmd);
++            continue;
++        }
++        if (res->image) {
+             found = true;
+             break;
+         }
+@@ -307,6 +467,8 @@
+     scanout = &vb->scanout[ss.scanout_id];
+ 
+     if (ss.resource_id == 0) {
++        scanout->resource_id = 0;
++        scanout->ds = NULL;
+         qemu_console_set_surface(scanout->con, NULL);
+         qemu_console_gl_scanout_disable(scanout->con);
+         return;
+@@ -340,7 +502,7 @@
+     scanout->ds = qemu_create_displaysurface_pixman(res->image);
+     qemu_console_set_surface(scanout->con, NULL);
+     qemu_console_set_surface(scanout->con, scanout->ds);
+-    res->scanout_bitmask = ss.scanout_id;
++    scanout->resource_id = res->resource_id;
+ }
+ 
+ static void
+@@ -819,6 +981,9 @@
+         break;
+     case VIRTIO_GPU_CMD_SET_SCANOUT:
+         rutabaga_cmd_set_scanout(g, cmd);
++        break;
++    case VIRTIO_GPU_CMD_SET_SCANOUT_BLOB:
++        rutabaga_cmd_set_scanout_blob(g, cmd);
+         break;
+     case VIRTIO_GPU_CMD_RESOURCE_FLUSH:
+         rutabaga_cmd_resource_flush(g, cmd);
