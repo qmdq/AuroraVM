@@ -1,0 +1,61 @@
+--- a/accel/henge/engine/core/cpu.h
++++ b/accel/henge/engine/core/cpu.h
+@@ -190,4 +190,5 @@
+     uint64_t tcr_el1;
+     uint64_t par_el1;        /* 0x4f0 */
++    uint64_t xjump_user;     /* use the alignment gap before ret_salt */
+     /* 0x500: what tags in the return tables (ret_tab) are xored with, [0] user, [1] kernel.
+        Bits 63..48, as ijc_salt; a new value empties that half of the tables. */
+@@ -352,3 +353,5 @@
+ #define HV_CPU_XJUMP_THUNK 0x4e0
++#define HV_CPU_XJUMP_USER  0x4f8
++_Static_assert(offsetof(HvCpu, xjump_user) == HV_CPU_XJUMP_USER, "HvCpu layout");
+ #define HV_CPU_TCR_EL1     0x4e8
+ #define HV_CPU_PAR_EL1     0x4f0
+--- a/accel/henge/engine/core/translate.c
++++ b/accel/henge/engine/core/translate.c
+@@ -400,4 +400,5 @@
+     put(e, 0x10000007u | 3u << 5);       /* adr x7, data */
+-    put(e, LDR_X(15, 28, HV_CPU_XJUMP_THUNK));
++    uint32_t slot = (!check && !e->flags) ? HV_CPU_XJUMP_USER : HV_CPU_XJUMP_THUNK;
++    put(e, LDR_X(15, 28, slot));
+     put(e, BR_X(15));
+     put(e, (e->flags & 0x7fffffffu) | (check ? 1u << 31 : 0));
+--- a/accel/henge/engine/core/machine.c
++++ b/accel/henge/engine/core/machine.c
+@@ -650,6 +650,10 @@
+     cpu->chain_thunk = (uint64_t)hv_chain_thunk;
+     cpu->ijc_thunk = (uint64_t)hv_ijc_thunk;
+     cpu->xjump_thunk = (uint64_t)hv_xjump_thunk;
++    extern void hv_xjump_user(void);
++    const char *user_jump = getenv("HV_XJUMP_USER");
++    cpu->xjump_user = user_jump && !strcmp(user_jump, "1") ?
++        (uint64_t)hv_xjump_user : cpu->xjump_thunk;
+     cpu->el = 1;
+     cpu->spsel = 1;
+     cpu->daif = HV_PSTATE_DAIF;
+--- a/accel/henge/engine/host/enter_elf.S
++++ b/accel/henge/engine/host/enter_elf.S
+@@ -350,5 +350,13 @@
++// Only the unchecked EL0/FP-enabled site has an all-zero flags word.
++// Keep the site for the common resolver, and preserve NZCV throughout.
++    .globl hv_xjump_user
++hv_xjump_user:
++    str x7, [x28, #CPU_REFILL_RET]
++    ldr x6, [x28, #CPU_IJC_SALT]
++    ldr x15, [x28, #CPU_IJC_TAB]
++    b .Lxjump_target
+ hv_xjump_thunk:
+     ldr w15, [x7]
+     tbz w15, #31, 2f
+     ldr w6, [x28, #CPU_EXIT_REQ]
+     cbnz w6, 3f
+@@ -363,6 +371,7 @@
+     and x15, x15, #15
+     add x15, x28, x15, lsl #3
+     ldr x15, [x15, #CPU_IJC_TAB]  // this flags value's table
++.Lxjump_target:
+     ldr x7, [x7, #8]
+     eor x7, x7, x6                // the tag
+     eor x6, x7, x7, lsr #16
+
