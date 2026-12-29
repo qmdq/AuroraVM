@@ -1,0 +1,84 @@
+--- a/iothread.c
++++ b/iothread.c
+@@ -12,6 +12,9 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#ifdef __linux__
++#include <sched.h>
++#endif
+ #include "qom/object.h"
+ #include "qom/object_interfaces.h"
+ #include "qemu/module.h"
+@@ -25,10 +28,71 @@
+ #include "qemu/rcu.h"
+ #include "qemu/main-loop.h"
+ 
++#ifdef __linux__
++/*
++ * Only application-owned NVMe I/O workers honor the auxiliary CPU list.
++ * Pin before the first AIO poll, so block thread-pool workers inherit it.
++ */
++static void nvme_iothread_bind_cpu(IOThread *iothread)
++{
++    const char *cores = getenv("AURORA_NVME_IO_CORES");
++    const char *id = object_get_canonical_path_component(OBJECT(iothread));
++    const char *p;
++    cpu_set_t inherited, one;
++    unsigned index;
++
++    if (!cores || !*cores || !id || strlen(id) != 7 ||
++        strncmp(id, "nvmeio", 6) || id[6] < '0' || id[6] > '3') {
++        return;
++    }
++    index = id[6] - '0';
++    p = cores;
++    do {
++        char *end;
++        long cpu = strtol(p, &end, 10);
++
++        if (end == p || cpu < 0 || cpu >= CPU_SETSIZE ||
++            (*end && *end != ',')) {
++            warn_report("invalid NVMe I/O affinity for %s", id);
++            return;
++        }
++        if (index == 0) {
++            /*
++             * Respect the process affinity established by the launcher and
++             * Android. A stale CPU selection must never widen that mask.
++             */
++            if (sched_getaffinity(0, sizeof(inherited), &inherited) != 0 ||
++                !CPU_ISSET(cpu, &inherited)) {
++                warn_report("%s: NVMe I/O core %ld outside inherited affinity",
++                            id, cpu);
++                return;
++            }
++            CPU_ZERO(&one);
++            CPU_SET(cpu, &one);
++            if (sched_setaffinity(0, sizeof(one), &one) != 0) {
++                warn_report("%s: could not bind NVMe I/O core %ld: %s",
++                            id, cpu, strerror(errno));
++            } else {
++                info_report("%s: bound NVMe I/O thread to CPU %ld", id, cpu);
++            }
++            return;
++        }
++        if (!*end) {
++            return;
++        }
++        p = end + 1;
++        index--;
++    } while (*p);
++}
++#endif
++
+ static void *iothread_run(void *opaque)
+ {
+     IOThread *iothread = opaque;
+ 
++#ifdef __linux__
++    nvme_iothread_bind_cpu(iothread);
++#endif
+     rcu_register_thread();
+     /*
+      * g_main_context_push_thread_default() must be called before anything
