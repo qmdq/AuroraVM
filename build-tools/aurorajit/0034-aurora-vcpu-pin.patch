@@ -8,33 +8,43 @@
  #include "qemu/error-report.h"
  #include "qapi/error.h"
  #include "qemu/main-loop.h"
-@@ -633,6 +634,29 @@
- static void *henge_cpu_thread_fn(void *arg)
- {
-     CPUState *cs = arg;
-+    /* Per-vCPU core pinning (HV_VCPU_PIN="core[,core...]"): vCPU i runs on
-+       the i-th listed core, one vCPU per big core, no scheduler migrations.
-+       Cores beyond the vCPU count stay unpinned. HV_VCPU_PIN=off disables. */
+@@ -681,6 +682,39 @@
+         }
+     }
+ 
++    /* The kicker and any helpers above inherit the auxiliary mask. Pin this
++     * vCPU only after creating them. */
 +    {
 +        const char *pin = getenv("HV_VCPU_PIN");
-+        if (!pin || !*pin) pin = getenv("PODROID_BIG_CORES");
-+        if (pin && *pin && !(pin[0] == 'o' && pin[1] == 'f' && pin[2] == 'f')) {
++        if (!pin || !*pin) {
++            pin = getenv("PODROID_VCPU_CORES");
++        }
++        if (!pin || !*pin) {
++            pin = getenv("PODROID_BIG_CORES");
++        }
++        if (pin && *pin && strcmp(pin, "off") != 0) {
 +            const char *tok = pin;
-+            for (unsigned i = 0; i < cs->cpu_index && *tok; i++) {
-+                while (*tok && *tok != ',') tok++;
-+                if (*tok == ',') tok++;
++            for (unsigned i = 0; i < cs->cpu_index && tok; i++) {
++                tok = strchr(tok, ',');
++                if (tok) {
++                    tok++;
++                }
 +            }
-+            if (*tok) {
-+                long core = strtol(tok, NULL, 10);
-+                cpu_set_t set;
-+                CPU_ZERO(&set);
-+                CPU_SET((int)core, &set);
-+                int rc = sched_setaffinity(0, sizeof(set), &set);
-+                fprintf(stderr, "henge-pin: vcpu%u -> core%ld rc=%d (%s)\n",
-+                        cs->cpu_index, core, rc, strerror(rc));
++            if (tok && *tok) {
++                char *end;
++                long core = strtol(tok, &end, 10);
++                if (end != tok && (!*end || *end == ',') &&
++                    core >= 0 && core < CPU_SETSIZE) {
++                    cpu_set_t set;
++                    CPU_ZERO(&set);
++                    CPU_SET((int)core, &set);
++                    int rc = sched_setaffinity(0, sizeof(set), &set);
++                    fprintf(stderr, "henge-pin: vcpu%u -> core%ld rc=%d (%s)\n",
++                            cs->cpu_index, core, rc, rc == 0 ? "ok" : strerror(errno));
++                }
 +            }
 +        }
 +    }
-     HvCpu *cpu;
-     /* Debug knobs are immutable for the lifetime of this QEMU process. */
-     const bool measure_cost = getenv("HENGE_COST") != NULL;
+     bql_lock();
+     qemu_thread_get_self(cs->thread);
+     cs->thread_id = qemu_get_thread_id();
