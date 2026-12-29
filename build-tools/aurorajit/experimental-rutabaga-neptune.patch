@@ -1,0 +1,12 @@
+diff --git a/hw/display/virtio-gpu-rutabaga.c b/hw/display/virtio-gpu-rutabaga.c
+--- a/hw/display/virtio-gpu-rutabaga.c
++++ b/hw/display/virtio-gpu-rutabaga.c
+@@ -1137,5 +1137,8 @@
+     DEFINE_PROP_BIT64("venus", VirtIOGPURutabaga, capset_mask,
+                       RUTABAGA_CAPSET_VENUS, false),
++    /* Only used with AuroraVM's UTM Neptune build of rutabaga. */
++    DEFINE_PROP_BIT64("neptune", VirtIOGPURutabaga, capset_mask,
++                      RUTABAGA_CAPSET_GFXSTREAM_MAGMA, false),
+     DEFINE_PROP_BIT64("gfxstream-vulkan", VirtIOGPURutabaga, capset_mask,
+                       RUTABAGA_CAPSET_GFXSTREAM_VULKAN, false),
+     DEFINE_PROP_BIT64("cross-domain", VirtIOGPURutabaga, capset_mask,
