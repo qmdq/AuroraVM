@@ -1,0 +1,49 @@
+--- a/hw/nvme/ctrl.c
++++ b/hw/nvme/ctrl.c
+@@ -2338,7 +2338,7 @@
+     nvme_enqueue_req_completion(nvme_cq(req), req);
+ }
+ 
+-void nvme_rw_complete_cb(void *opaque, int ret)
++static void nvme_rw_finish(void *opaque, int ret)
+ {
+     NvmeRequest *req = opaque;
+     NvmeNamespace *ns = req->ns;
+@@ -2390,6 +2390,29 @@
+                         nvme_l2b(ns, le16_to_cpu(rw->nlb) + 1) <= 4 * KiB;
+ 
+     nvme_queue_completion(cq, req, allow_inline);
++}
++
++void nvme_rw_complete_cb(void *opaque, int ret)
++{
++    NvmeRequest *req = opaque;
++    NvmeRwCmd *rw = (NvmeRwCmd *)&req->cmd;
++
++    /*
++     * The final callback covers both DMA and buffered I/O, including
++     * separate metadata. Persist all parts before returning a FUA CQE.
++     * An aborted or failed request must not start another block operation.
++     */
++    if (!ret && !req->status &&
++        (req->cmd.opcode == NVME_CMD_WRITE ||
++         req->cmd.opcode == NVME_CMD_WRITE_ZEROES ||
++         req->cmd.opcode == NVME_CMD_ZONE_APPEND) &&
++        (le16_to_cpu(rw->control) & NVME_RW_FUA)) {
++        trace_aurora_nvme_fua_flush(nvme_cid(req));
++        req->aiocb = blk_aio_flush(req->ns->blkconf.blk, nvme_rw_finish, req);
++        return;
++    }
++
++    nvme_rw_finish(req, ret);
+ }
+ 
+ static void nvme_rw_cb(void *opaque, int ret)
+--- a/hw/nvme/trace-events
++++ b/hw/nvme/trace-events
+@@ -1,4 +1,5 @@
+ # successful events
++aurora_nvme_fua_flush(uint16_t cid) "cid %u"
+ aurora_nvme_cq_inline(uint16_t cq, uint16_t cid) "cq %u cid %u"
+ pci_nvme_irq_msix(uint32_t vector) "raising MSI-X IRQ vector %u"
+ aurora_nvme_irq_issue(uint64_t id, uint16_t cq, uint16_t cid, uint32_t vector, uint64_t cqe_ns, uint64_t issue_ns) "id %"PRIu64" cq %u cid %u vector %u cqe_ns %"PRIu64" issue_ns %"PRIu64
