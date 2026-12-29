@@ -1,0 +1,47 @@
+--- a/accel/henge/engine/host/jit_region_linux.c
++++ b/accel/henge/engine/host/jit_region_linux.c
+@@ -101,9 +101,44 @@
+     return n;
+ }
+ 
++#if defined(__aarch64__)
++static unsigned pair_dline, pair_iline;
++
++__attribute__((constructor)) static void init_pair_sync(void) {
++    const char *value = getenv("HV_JIT_PAIR_SYNC");
++    if (!value || strcmp(value, "1")) return;
++    uint64_t ctr;
++    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
++    pair_dline = 4u << ((ctr >> 16) & 15);
++    pair_iline = 4u << (ctr & 15);
++}
++
++/* Both aliases cover the same bytes. Finish all cleans before any
++ * invalidation and all invalidations before executing the new code. */
++static void sync_aliases(uintptr_t rx, uintptr_t rw, size_t bytes) {
++    uintptr_t d = pair_dline, i = pair_iline;
++    for (uintptr_t p = rw & ~(d - 1); p < rw + bytes; p += d)
++        __asm__ volatile("dc cvau, %0" :: "r"(p) : "memory");
++    for (uintptr_t p = rx & ~(d - 1); p < rx + bytes; p += d)
++        __asm__ volatile("dc cvau, %0" :: "r"(p) : "memory");
++    __asm__ volatile("dsb ish" ::: "memory");
++    for (uintptr_t p = rw & ~(i - 1); p < rw + bytes; p += i)
++        __asm__ volatile("ic ivau, %0" :: "r"(p) : "memory");
++    for (uintptr_t p = rx & ~(i - 1); p < rx + bytes; p += i)
++        __asm__ volatile("ic ivau, %0" :: "r"(p) : "memory");
++    __asm__ volatile("dsb ish\n\tisb" ::: "memory");
++}
++#endif
++
+ void hv_jit_finish(HvJitRegion *region, uint32_t *start, size_t words) {
+     if (!start || !words) return;
+     if (!host_has_sb()) rewrite_unsupported((uint32_t *)((uint8_t *)start + region->rw_diff), words);
++#if defined(__aarch64__)
++    if (pair_dline && region->rw_diff) {
++        sync_aliases((uintptr_t)start, (uintptr_t)start + region->rw_diff, words * 4);
++        return;
++    }
++#endif
+     /* 写的是别名、跑的是主映射：两边的 VA 都做一次维护，PIPT D-cache 下
+        清一次物理行就够，但多做一次只花几十纳秒，不值得去赌。 */
+     __builtin___clear_cache((char *)start, (char *)start + words * 4);
