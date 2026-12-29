@@ -1,0 +1,390 @@
+--- a/block/block-backend.c
++++ b/block/block-backend.c
+@@ -1575,6 +1575,8 @@
+     BlkRwCo rwco;
+     int64_t bytes;
+     bool has_returned;
++    AioContext *work_ctx;
++    AioContext *completion_ctx;
+ } BlkAioEmAIOCB;
+ 
+ static const AIOCBInfo blk_aio_em_aiocb_info = {
+@@ -1597,11 +1599,11 @@
+     blk_aio_complete(acb);
+ }
+ 
+-static BlockAIOCB *blk_aio_prwv(BlockBackend *blk, int64_t offset,
+-                                int64_t bytes,
+-                                void *iobuf, CoroutineEntry co_entry,
+-                                BdrvRequestFlags flags,
+-                                BlockCompletionFunc *cb, void *opaque)
++static BlockAIOCB *blk_aio_prwv_on(BlockBackend *blk, int64_t offset,
++                                  int64_t bytes,
++                                  void *iobuf, CoroutineEntry co_entry,
++                                  BdrvRequestFlags flags, AioContext *work_ctx,
++                                  BlockCompletionFunc *cb, void *opaque)
+ {
+     BlkAioEmAIOCB *acb;
+     Coroutine *co;
+@@ -1618,8 +1620,10 @@
+     acb->bytes = bytes;
+     acb->has_returned = false;
+ 
++    acb->completion_ctx = qemu_get_current_aio_context();
++    acb->work_ctx = work_ctx != acb->completion_ctx ? work_ctx : NULL;
+     co = qemu_coroutine_create(co_entry, acb);
+-    aio_co_enter(qemu_get_current_aio_context(), co);
++    aio_co_enter(acb->completion_ctx, co);
+ 
+     acb->has_returned = true;
+     if (acb->rwco.ret != NOT_DONE) {
+@@ -1630,6 +1634,32 @@
+     return &acb->common;
+ }
+ 
++static BlockAIOCB *blk_aio_prwv(BlockBackend *blk, int64_t offset,
++                                int64_t bytes,
++                                void *iobuf, CoroutineEntry co_entry,
++                                BdrvRequestFlags flags,
++                                BlockCompletionFunc *cb, void *opaque)
++{
++    return blk_aio_prwv_on(blk, offset, bytes, iobuf, co_entry, flags, NULL,
++                           cb, opaque);
++}
++
++static void coroutine_fn blk_aio_enter_work_context(BlkAioEmAIOCB *acb)
++{
++    if (acb->work_ctx) {
++        aio_co_reschedule_self(acb->work_ctx);
++        trace_aurora_blk_aio_worker(qemu_get_thread_id());
++    }
++}
++
++static void coroutine_fn blk_aio_complete_on_submitter(BlkAioEmAIOCB *acb)
++{
++    if (acb->work_ctx) {
++        aio_co_reschedule_self(acb->completion_ctx);
++    }
++    blk_aio_complete(acb);
++}
++
+ static void coroutine_fn blk_aio_read_entry(void *opaque)
+ {
+     BlkAioEmAIOCB *acb = opaque;
+@@ -1637,9 +1667,10 @@
+     QEMUIOVector *qiov = rwco->iobuf;
+ 
+     assert(qiov->size == acb->bytes);
++    blk_aio_enter_work_context(acb);
+     rwco->ret = blk_co_do_preadv_part(rwco->blk, rwco->offset, acb->bytes, qiov,
+                                       0, rwco->flags);
+-    blk_aio_complete(acb);
++    blk_aio_complete_on_submitter(acb);
+ }
+ 
+ static void coroutine_fn blk_aio_write_entry(void *opaque)
+@@ -1649,9 +1680,10 @@
+     QEMUIOVector *qiov = rwco->iobuf;
+ 
+     assert(!qiov || qiov->size == acb->bytes);
++    blk_aio_enter_work_context(acb);
+     rwco->ret = blk_co_do_pwritev_part(rwco->blk, rwco->offset, acb->bytes,
+                                        qiov, 0, rwco->flags);
+-    blk_aio_complete(acb);
++    blk_aio_complete_on_submitter(acb);
+ }
+ 
+ BlockAIOCB *blk_aio_pwrite_zeroes(BlockBackend *blk, int64_t offset,
+@@ -1871,8 +1903,9 @@
+     BlkAioEmAIOCB *acb = opaque;
+     BlkRwCo *rwco = &acb->rwco;
+ 
++    blk_aio_enter_work_context(acb);
+     rwco->ret = blk_co_do_flush(rwco->blk);
+-    blk_aio_complete(acb);
++    blk_aio_complete_on_submitter(acb);
+ }
+ 
+ BlockAIOCB *blk_aio_flush(BlockBackend *blk,
+@@ -1880,6 +1913,45 @@
+ {
+     IO_CODE();
+     return blk_aio_prwv(blk, 0, 0, NULL, blk_aio_flush_entry, 0, cb, opaque);
++}
++
++BlockAIOCB *blk_aio_preadv_on(BlockBackend *blk, int64_t offset,
++                              QEMUIOVector *qiov, BdrvRequestFlags flags,
++                              AioContext *ctx, BlockCompletionFunc *cb,
++                              void *opaque)
++{
++    IO_CODE();
++    assert((uint64_t)qiov->size <= INT64_MAX);
++    return blk_aio_prwv_on(blk, offset, qiov->size, qiov, blk_aio_read_entry, flags, ctx,
++                           cb, opaque);
++}
++
++BlockAIOCB *blk_aio_pwritev_on(BlockBackend *blk, int64_t offset,
++                               QEMUIOVector *qiov, BdrvRequestFlags flags,
++                               AioContext *ctx, BlockCompletionFunc *cb,
++                               void *opaque)
++{
++    IO_CODE();
++    assert((uint64_t)qiov->size <= INT64_MAX);
++    return blk_aio_prwv_on(blk, offset, qiov->size, qiov, blk_aio_write_entry, flags, ctx,
++                           cb, opaque);
++}
++
++BlockAIOCB *blk_aio_pwrite_zeroes_on(BlockBackend *blk, int64_t offset,
++                                     int64_t bytes, BdrvRequestFlags flags,
++                                     AioContext *ctx, BlockCompletionFunc *cb,
++                                     void *opaque)
++{
++    IO_CODE();
++    return blk_aio_prwv_on(blk, offset, bytes, NULL, blk_aio_write_entry,
++                           flags | BDRV_REQ_ZERO_WRITE, ctx, cb, opaque);
++}
++
++BlockAIOCB *blk_aio_flush_on(BlockBackend *blk, AioContext *ctx,
++                             BlockCompletionFunc *cb, void *opaque)
++{
++    IO_CODE();
++    return blk_aio_prwv_on(blk, 0, 0, NULL, blk_aio_flush_entry, 0, ctx, cb, opaque);
+ }
+ 
+ int coroutine_fn blk_co_flush(BlockBackend *blk)
+--- a/include/system/block-backend-io.h
++++ b/include/system/block-backend-io.h
+@@ -53,6 +53,26 @@
+                             BlockCompletionFunc *cb, void *opaque);
+ BlockAIOCB *blk_aio_flush(BlockBackend *blk,
+                           BlockCompletionFunc *cb, void *opaque);
++
++/*
++ * Execute the block operation in ctx (NULL selects the submitting context).
++ * The callback always runs in the submitting context. The caller keeps ctx
++ * alive until all submitted requests have completed.
++ */
++BlockAIOCB *blk_aio_preadv_on(BlockBackend *blk, int64_t offset,
++                              QEMUIOVector *qiov, BdrvRequestFlags flags,
++                              AioContext *ctx, BlockCompletionFunc *cb,
++                              void *opaque);
++BlockAIOCB *blk_aio_pwritev_on(BlockBackend *blk, int64_t offset,
++                               QEMUIOVector *qiov, BdrvRequestFlags flags,
++                               AioContext *ctx, BlockCompletionFunc *cb,
++                               void *opaque);
++BlockAIOCB *blk_aio_pwrite_zeroes_on(BlockBackend *blk, int64_t offset,
++                                     int64_t bytes, BdrvRequestFlags flags,
++                                     AioContext *ctx, BlockCompletionFunc *cb,
++                                     void *opaque);
++BlockAIOCB *blk_aio_flush_on(BlockBackend *blk, AioContext *ctx,
++                             BlockCompletionFunc *cb, void *opaque);
+ BlockAIOCB *blk_aio_zone_report(BlockBackend *blk, int64_t offset,
+                                 unsigned int *nr_zones,
+                                 BlockZoneDescriptor *zones,
+--- a/block/trace-events
++++ b/block/trace-events
+@@ -5,6 +5,7 @@
+ bdrv_lock_medium(void *bs, bool locked) "bs %p locked %d"
+ 
+ # block-backend.c
++aurora_blk_aio_worker(int tid) "tid %d"
+ blk_co_preadv(void *blk, void *bs, int64_t offset, int64_t bytes, int flags) "blk %p bs %p offset %"PRId64" bytes %" PRId64 " flags 0x%x"
+ blk_co_pwritev(void *blk, void *bs, int64_t offset, int64_t bytes, int flags) "blk %p bs %p offset %"PRId64" bytes %" PRId64 " flags 0x%x"
+ blk_root_attach(void *child, void *blk, void *bs) "child %p blk %p bs %p"
+--- a/hw/nvme/nvme.h
++++ b/hw/nvme/nvme.h
+@@ -698,6 +698,9 @@
+      * device state manipulation stay on the main loop.
+      */
+     struct IOThread *iothread;
++    struct IOThread *io_workers[3];
++    AioContext *io_worker_ctx[4];
++    unsigned num_io_workers;
+     AioContext  *iothread_ctx;
+     bool        iothread_parked; /* reset: iothread must not touch queues */
+ 
+--- a/hw/nvme/ctrl.c
++++ b/hw/nvme/ctrl.c
+@@ -1555,16 +1555,58 @@
+     return nvme_tx(n, &req->sg, ptr, len, dir);
+ }
+ 
++/*
++ * The block coroutine may run on a different thread, but the DMA state,
++ * request and completion remain in the submitting context.
++ */
++static AioContext *nvme_io_worker(NvmeRequest *req)
++{
++    NvmeCtrl *n = nvme_ctrl(req);
++    unsigned cqid = req->sq->cqid;
++
++    if (!cqid || !n->num_io_workers) {
++        return NULL;
++    }
++    return n->io_worker_ctx[(cqid - 1) % n->num_io_workers];
++}
++
++static BlockAIOCB *nvme_dma_read_on(int64_t offset, QEMUIOVector *iov,
++                                   BlockCompletionFunc *cb, void *cb_opaque,
++                                   void *opaque)
++{
++    NvmeRequest *req = opaque;
++
++    return blk_aio_preadv_on(req->ns->blkconf.blk, offset, iov, 0,
++                            nvme_io_worker(req), cb, cb_opaque);
++}
++
++static BlockAIOCB *nvme_dma_write_on(int64_t offset, QEMUIOVector *iov,
++                                    BlockCompletionFunc *cb, void *cb_opaque,
++                                    void *opaque)
++{
++    NvmeRequest *req = opaque;
++
++    return blk_aio_pwritev_on(req->ns->blkconf.blk, offset, iov, 0,
++                             nvme_io_worker(req), cb, cb_opaque);
++}
++
+ static inline void nvme_blk_read(BlockBackend *blk, int64_t offset,
+                                  uint32_t align, BlockCompletionFunc *cb,
+                                  NvmeRequest *req)
+ {
+     assert(req->sg.flags & NVME_SG_ALLOC);
+ 
++    AioContext *ctx = nvme_io_worker(req);
++
+     if (req->sg.flags & NVME_SG_DMA) {
+-        req->aiocb = dma_blk_read(blk, &req->sg.qsg, offset, align, cb, req);
++        if (ctx) {
++            req->aiocb = dma_blk_io(&req->sg.qsg, offset, align, nvme_dma_read_on,
++                                    req, cb, req, DMA_DIRECTION_FROM_DEVICE);
++        } else {
++            req->aiocb = dma_blk_read(blk, &req->sg.qsg, offset, align, cb, req);
++        }
+     } else {
+-        req->aiocb = blk_aio_preadv(blk, offset, &req->sg.iov, 0, cb, req);
++        req->aiocb = blk_aio_preadv_on(blk, offset, &req->sg.iov, 0, ctx, cb, req);
+     }
+ }
+ 
+@@ -1574,10 +1616,17 @@
+ {
+     assert(req->sg.flags & NVME_SG_ALLOC);
+ 
++    AioContext *ctx = nvme_io_worker(req);
++
+     if (req->sg.flags & NVME_SG_DMA) {
+-        req->aiocb = dma_blk_write(blk, &req->sg.qsg, offset, align, cb, req);
++        if (ctx) {
++            req->aiocb = dma_blk_io(&req->sg.qsg, offset, align, nvme_dma_write_on,
++                                    req, cb, req, DMA_DIRECTION_TO_DEVICE);
++        } else {
++            req->aiocb = dma_blk_write(blk, &req->sg.qsg, offset, align, cb, req);
++        }
+     } else {
+-        req->aiocb = blk_aio_pwritev(blk, offset, &req->sg.iov, 0, cb, req);
++        req->aiocb = blk_aio_pwritev_on(blk, offset, &req->sg.iov, 0, ctx, cb, req);
+     }
+ }
+ 
+@@ -2408,7 +2457,8 @@
+          req->cmd.opcode == NVME_CMD_ZONE_APPEND) &&
+         (le16_to_cpu(rw->control) & NVME_RW_FUA)) {
+         trace_aurora_nvme_fua_flush(nvme_cid(req));
+-        req->aiocb = blk_aio_flush(req->ns->blkconf.blk, nvme_rw_finish, req);
++        req->aiocb = blk_aio_flush_on(req->ns->blkconf.blk, nvme_io_worker(req),
++                                     nvme_rw_finish, req);
+         return;
+     }
+ 
+@@ -3759,7 +3809,8 @@
+         trace_pci_nvme_flush_ns(iocb->nsid);
+ 
+         iocb->ns = NULL;
+-        iocb->aiocb = blk_aio_flush(ns->blkconf.blk, nvme_flush_ns_cb, iocb);
++        iocb->aiocb = blk_aio_flush_on(ns->blkconf.blk, nvme_io_worker(iocb->req),
++                                      nvme_flush_ns_cb, iocb);
+         return;
+     }
+ 
+@@ -4076,9 +4127,10 @@
+                          BLOCK_ACCT_WRITE);
+         nvme_blk_write(blk, data_offset, BDRV_SECTOR_SIZE, nvme_rw_cb, req);
+     } else {
+-        req->aiocb = blk_aio_pwrite_zeroes(blk, data_offset, data_size,
+-                                           BDRV_REQ_MAY_UNMAP, nvme_rw_cb,
+-                                           req);
++        req->aiocb = blk_aio_pwrite_zeroes_on(blk, data_offset, data_size,
++                                              BDRV_REQ_MAY_UNMAP,
++                                              nvme_io_worker(req), nvme_rw_cb,
++                                              req);
+     }
+ 
+     return NVME_NO_COMPLETE;
+@@ -9984,6 +10036,43 @@
+     ns->attached++;
+ }
+ 
++static bool nvme_init_io_workers(NvmeCtrl *n, Error **errp)
++{
++    IOThread *threads[] = {
++        n->iothread, n->io_workers[0], n->io_workers[1], n->io_workers[2],
++    };
++    unsigned count = threads[2] || threads[3] ? 4 : threads[1] ? 2 : 0;
++
++    if (!count) {
++        if (threads[0]) {
++            n->iothread_ctx = iothread_get_aio_context(threads[0]);
++        }
++        return true;
++    }
++
++    for (unsigned i = 0; i < count; i++) {
++        if (!threads[i]) {
++            error_setg(errp, "NVMe requires two or four consecutive IOThreads");
++            return false;
++        }
++        AioContext *ctx = iothread_get_aio_context(threads[i]);
++
++        for (unsigned j = 0; j < i; j++) {
++            if (n->io_worker_ctx[j] == ctx) {
++                error_setg(errp, "NVMe IOThread links must be distinct");
++                return false;
++            }
++        }
++        n->io_worker_ctx[i] = ctx;
++    }
++    /*
++     * Keep controller state and SQ/CQ callbacks under the BQL in mapped mode.
++     * Multiple AioContexts only execute the independent block coroutines.
++     */
++    n->num_io_workers = count;
++    return true;
++}
++
+ static void nvme_realize(PCIDevice *pci_dev, Error **errp)
+ {
+     NvmeCtrl *n = NVME(pci_dev);
+@@ -10013,8 +10102,8 @@
+         object_ref(OBJECT(pn->subsys));
+     }
+ 
+-    if (!pci_is_vf(pci_dev) && n->iothread) {
+-        n->iothread_ctx = iothread_get_aio_context(n->iothread);
++    if (!pci_is_vf(pci_dev) && !nvme_init_io_workers(n, errp)) {
++        return;
+     }
+ 
+     if (!nvme_check_params(n, errp)) {
+@@ -10127,6 +10216,12 @@
+ static const Property nvme_props[] = {
+     DEFINE_BLOCK_PROPERTIES(NvmeCtrl, namespace.blkconf),
+     DEFINE_PROP_LINK("iothread", NvmeCtrl, iothread, TYPE_IOTHREAD,
++                     IOThread *),
++    DEFINE_PROP_LINK("aurora-iothread2", NvmeCtrl, io_workers[0], TYPE_IOTHREAD,
++                     IOThread *),
++    DEFINE_PROP_LINK("aurora-iothread3", NvmeCtrl, io_workers[1], TYPE_IOTHREAD,
++                     IOThread *),
++    DEFINE_PROP_LINK("aurora-iothread4", NvmeCtrl, io_workers[2], TYPE_IOTHREAD,
+                      IOThread *),
+     DEFINE_PROP_LINK("pmrdev", NvmeCtrl, pmr.dev, TYPE_MEMORY_BACKEND,
+                      HostMemoryBackend *),
