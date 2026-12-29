@@ -1,0 +1,273 @@
+--- a/accel/henge/engine/core/aurora_adpf.h
++++ b/accel/henge/engine/core/aurora_adpf.h
+@@ -10,6 +10,7 @@
+ #define HV_ADPF_BATCH_EXITS 32u
+ HvAdpf *hv_adpf_create(unsigned ncpus);
+ void hv_adpf_destroy(HvAdpf *a);
++void hv_adpf_interact(void);
+ void hv_adpf_bind(HvAdpf *a, unsigned index);
+ void hv_adpf_unbind(HvAdpf *a, unsigned index);
+ int hv_adpf_ready(HvAdpf *a);
+--- a/accel/henge/engine/core/aurora_adpf.c
++++ b/accel/henge/engine/core/aurora_adpf.c
+@@ -21,18 +21,25 @@
+ #define NS_MS 1000000ull
+ #define CALIBRATE 8
+ #define IDLE_NS (500 * NS_MS)
++#define INTERACTION_NS (750 * NS_MS)
++
++/* One QEMU process handles one VM. Input only stores a timestamp and leaves
++ * all PerformanceHint calls to the worker. */
++static _Atomic uint64_t interaction_until;
+ typedef struct {
+     _Atomic uint64_t token;   /* generation:tid, tid=0 means unbound */
+     _Atomic uint64_t sample;  /* generation:wall ns; last sample wins */
+     /* Below is owned exclusively by the worker. */
+     uint64_t seen, last, calibration[CALIBRATE];
++    uint64_t baseline, applied_target;
+     unsigned n, reported;
+     int failed;
+     APerformanceHintSession *session;
+ } Slot;
+ struct HvAdpf {
+     _Atomic unsigned refs, stop, ready;
+-    unsigned ncpus;
++    unsigned ncpus, target_percent;
++    bool dynamic_target;
+     uint64_t target;
+     Slot slots[];
+ };
+@@ -43,6 +50,15 @@
+     if (clock_gettime(clock, &t) != 0) return 0;
+     return (uint64_t)t.tv_sec * 1000000000ull + t.tv_nsec;
+ }
++void hv_adpf_interact(void)
++{
++    uint64_t t = now(CLOCK_MONOTONIC);
++    if (t) {
++        atomic_store_explicit(&interaction_until, t + INTERACTION_NS,
++                              memory_order_relaxed);
++    }
++}
++
+ static void release(HvAdpf *a)
+ {
+     if (atomic_fetch_sub(&a->refs, 1) == 1) free(a);
+@@ -53,9 +69,8 @@
+     if (ns > 100 * NS_MS) return 100 * NS_MS;
+     return ns;
+ }
+-static uint64_t target_for(HvAdpf *a, Slot *s)
+-{
+-    if (a->target) return a->target;
++static uint64_t baseline_for(Slot *s)
++{
+     for (unsigned i = 1; i < CALIBRATE; ++i) {
+         uint64_t x = s->calibration[i];
+         unsigned j = i;
+@@ -64,8 +79,20 @@
+         }
+         s->calibration[j] = x;
+     }
+-    /* A modest 10% improvement goal, not a fabricated frame deadline. */
+-    return clamp_target(s->calibration[CALIBRATE/2] * 9 / 10);
++    return s->calibration[CALIBRATE / 2];
++}
++
++static uint64_t target_for(const HvAdpf *a, const Slot *s,
++                           bool boost, bool warm)
++{
++    if (a->target) return a->target;
++    unsigned percent = a->target_percent;
++    if (warm) {
++        percent = 100;
++    } else if (boost) {
++        percent -= 10;
++    }
++    return clamp_target(s->baseline * percent / 100);
+ }
+ static void *worker(void *opaque)
+ {
+@@ -80,6 +107,7 @@
+         APerformanceHintManager *, const int32_t *, size_t, int64_t);
+     typedef int64_t (*GetUpdateRate)(APerformanceHintManager *);
+     typedef int (*ReportDuration)(APerformanceHintSession *, int64_t);
++    typedef int (*UpdateTarget)(APerformanceHintSession *, int64_t);
+     typedef void (*CloseSession)(APerformanceHintSession *);
+     typedef AThermalManager *(*AcquireThermal)(void);
+     typedef AThermalStatus (*GetThermalStatus)(AThermalManager *);
+@@ -89,6 +117,7 @@
+     LOAD(CreateSession, APerformanceHint_createSession);
+     LOAD(GetUpdateRate, APerformanceHint_getPreferredUpdateRateNanos);
+     LOAD(ReportDuration, APerformanceHint_reportActualWorkDuration);
++    LOAD(UpdateTarget, APerformanceHint_updateTargetWorkDuration);
+     LOAD(CloseSession, APerformanceHint_closeSession);
+     LOAD(AcquireThermal, AThermal_acquireManager);
+     LOAD(GetThermalStatus, AThermal_getCurrentThermalStatus);
+@@ -108,18 +137,21 @@
+     /* Do not send more often than the platform's preferred rate. */
+     uint64_t period = rate > 20 * NS_MS ? (uint64_t)rate : 20 * NS_MS;
+     if (period > 1000 * NS_MS) goto end;
+-    const struct timespec sleep_time = {period / 1000000000ull, period % 1000000000ull};
+     uint64_t idle_ns = period * 3 > IDLE_NS ? period * 3 : IDLE_NS;
+     uint64_t next_thermal = 0;
+-    int cool = 0;
++    bool cool = false, warm = false;
+     while (!atomic_load(&a->stop)) {
+         uint64_t t = now(CLOCK_MONOTONIC);
+         if (t >= next_thermal) {
+             int status = p_AThermal_getCurrentThermalStatus(thermal);
+             cool = status >= ATHERMAL_STATUS_NONE && status < ATHERMAL_STATUS_SEVERE;
++            warm = status >= ATHERMAL_STATUS_MODERATE;
+             atomic_store(&a->ready, cool);
+             next_thermal = t + 1000 * NS_MS;
+         }
++        bool active = false;
++        bool boost = a->dynamic_target &&
++            t < atomic_load_explicit(&interaction_until, memory_order_relaxed);
+         for (unsigned i = 0; i < a->ncpus; ++i) {
+             Slot *s = &a->slots[i];
+             uint64_t token = atomic_load(&s->token);
+@@ -137,11 +169,14 @@
+             s->last = t;
+             uint64_t duration = (uint32_t)sample;
+             if (s->failed) continue;
++            active = true;
+             if (!s->session) {
+                 s->calibration[s->n++] = duration;
+                 if (s->n != CALIBRATE) continue;
+                 int32_t tid = (int32_t)token;
+-                uint64_t target = target_for(a, s);
++                s->baseline = baseline_for(s);
++                uint64_t target = target_for(a, s, boost && p_APerformanceHint_updateTargetWorkDuration, a->dynamic_target && warm);
++                s->applied_target = target;
+                 s->session = p_APerformanceHint_createSession(manager, &tid, 1, target);
+                 if (!s->session) { s->failed = 1; continue; }
+                 if (token != atomic_load(&s->token)) {
+@@ -153,6 +188,18 @@
+                 /* Calibration preceded the session; only report new work. */
+                 continue;
+             }
++            if (a->dynamic_target && p_APerformanceHint_updateTargetWorkDuration) {
++                uint64_t target = target_for(a, s, boost, warm);
++                if (target != s->applied_target) {
++                    if (p_APerformanceHint_updateTargetWorkDuration(s->session, target) != 0) {
++                        p_APerformanceHint_closeSession(s->session);
++                        s->session = NULL;
++                        s->failed = 1;
++                        continue;
++                    }
++                    s->applied_target = target;
++                }
++            }
+             if (p_APerformanceHint_reportActualWorkDuration(s->session, duration) != 0) {
+                 p_APerformanceHint_closeSession(s->session);
+                 s->session = NULL; s->failed = 1; continue;
+@@ -162,6 +209,10 @@
+                         i, (unsigned long long)duration);
+             }
+         }
++        uint64_t interval = !active && period < 100 * NS_MS ? 100 * NS_MS : period;
++        const struct timespec sleep_time = {
++            interval / 1000000000ull, interval % 1000000000ull
++        };
+         nanosleep(&sleep_time, NULL);
+     }
+ end:
+@@ -190,12 +241,23 @@
+         atomic_init(&a->slots[i].token, 0);
+         atomic_init(&a->slots[i].sample, 0);
+     }
++    a->target_percent = 90;
++    const char *percent = getenv("HV_ADPF_TARGET_PERCENT");
++    if (percent && *percent) {
++        char *end;
++        unsigned long value = strtoul(percent, &end, 10);
++        if (!*end && value >= 60 && value <= 100) {
++            a->target_percent = value;
++            a->dynamic_target = true;
++        }
++    }
+     const char *target = getenv("HV_ADPF_TARGET_US");
+     if (target) {
+         char *end;
+         unsigned long v = strtoul(target, &end, 10);
+         if (*target && !*end && v >= 50 && v <= 100000) a->target = v * 1000ull;
+     }
++    if (a->target) a->dynamic_target = false;
+     pthread_attr_t attr;
+     if (pthread_attr_init(&attr)) { free(a); return NULL; }
+     pthread_t thread;
+@@ -244,6 +306,7 @@
+ #else
+ HvAdpf *hv_adpf_create(unsigned ncpus) { (void)ncpus; return 0; }
+ void hv_adpf_destroy(HvAdpf *a) { (void)a; }
++void hv_adpf_interact(void) {}
+ void hv_adpf_bind(HvAdpf *a, unsigned i) { (void)a; (void)i; }
+ void hv_adpf_unbind(HvAdpf *a, unsigned i) { (void)a; (void)i; }
+ int hv_adpf_ready(HvAdpf *a) { (void)a; return 0; }
+--- a/include/ui/input.h
++++ b/include/ui/input.h
+@@ -58,6 +58,8 @@
+ void qemu_input_event_send_impl(QemuConsole *src, QemuInputEvent *evt);
+ void qemu_input_event_sync(void);
+ void qemu_input_event_sync_impl(void);
++/* One system accelerator may subscribe to keyboard and button presses. */
++void qemu_input_set_guest_activity_callback(void (*callback)(void));
+ 
+ void qemu_input_event_send_key_linux(QemuConsole *src, unsigned int lnx,
+                                      bool down);
+--- a/ui/input.c
++++ b/ui/input.c
+@@ -341,6 +341,13 @@
+     queue_count++;
+ }
+ 
++static void (*guest_activity_callback)(void);
++
++void qemu_input_set_guest_activity_callback(void (*callback)(void))
++{
++    guest_activity_callback = callback;
++}
++
+ void qemu_input_event_send_impl(QemuConsole *src, QemuInputEvent *evt)
+ {
+     QemuInputHandlerState *s;
+@@ -351,6 +358,11 @@
+     s = qemu_input_find_handler(1 << evt->type, src);
+     if (!s) {
+         return;
++    }
++    if (guest_activity_callback &&
++        ((evt->type == INPUT_EVENT_KIND_KEY && evt->key.down) ||
++         (evt->type == INPUT_EVENT_KIND_BTN && evt->btn.down))) {
++        guest_activity_callback();
+     }
+     s->handler->event(s->dev, src, evt);
+     s->events++;
+--- a/accel/henge/henge-accel.c
++++ b/accel/henge/henge-accel.c
+@@ -45,6 +45,8 @@
+  * looked prudent was in fact the reason migration was not being refused. */
+ #include "migration/misc.h"
+ #include "system/henge-engine.h"
++#include "ui/input.h"
++#include "engine/core/aurora_adpf.h"
+ /* 注意：这里**不** include "trace.h"。这个配置（--without-default-features）下
+    build/trace.h 不会生成，只有 build/trace/trace-root.h。accel/henge/trace-events
+    仍然保留（trace/meson.build 要求它存在），等真的要用时再按 QEMU 的方式接。 */
+@@ -990,6 +992,14 @@
+     qemu_add_vm_change_state_handler(henge_vm_state, h->m);
+ 
+     migration_add_notifier(&henge_migration_notifier, henge_migration_notify);
++#ifdef __ANDROID__
++    const char *adpf = getenv("HV_ADPF_VCPU");
++    const char *interaction = getenv("HV_ADPF_INTERACTION");
++    if (adpf && !strcmp(adpf, "1") && getenv("HV_ADPF_TARGET_PERCENT") &&
++        (!interaction || strcmp(interaction, "0"))) {
++        qemu_input_set_guest_activity_callback(hv_adpf_interact);
++    }
++#endif
+ 
+     return 0;
+ }
