@@ -4,24 +4,35 @@
 
 <div align="center">
 
-<img src="docs/qodroid-logo.png" alt="Qodroid" width="112" />
+# AuroraVM
 
-# Qodroid
+**在 ARM64 Android 手机上运行 Windows 11 ARM64 和 Linux 虚拟机，无需 root。**
 
-**在 Android 手机上运行真实的 Linux 与 Windows 虚拟机，无需 root。**
-
-Qodroid 是 [ExTV/Podroid](https://github.com/ExTV/Podroid) 的修改版（GPL v2，包名 `com.pxkf.qodroid`），在 arm64 手机上运行带独立内核的 Alpine Linux，也可以加载磁盘镜像启动 Windows 11 ARM64。
-
-引擎默认使用自研的 **henge**（ARM64→ARM64 1:1 直译，guest 指令直接跑在手机核心上，不需要 root / KVM）：SM8850 实测单核约为宿主原生的 **40–50%**、4 线程约 **50%**，比纯软件模拟快数倍。引擎补丁以 GPL-2.0 开源在 [mf9593/qemu-henge](https://github.com/mf9593/qemu-henge)。
+AuroraVM 基于 Qodroid 和 Podroid，使用 QEMU 和 HengE 将 ARM64 客机代码动态翻译后交给手机 CPU 执行。可导入自己的系统镜像，在应用内通过桌面查看器或终端操作虚拟机。
 
 [![License: GPL v2](https://img.shields.io/badge/license-GPLv2-blue?style=flat-square)](LICENSE)
 ![Android 8+](https://img.shields.io/badge/Android-8%2B-3DDC84?style=flat-square&logo=android&logoColor=white)
 ![arm64](https://img.shields.io/badge/arch-arm64-orange?style=flat-square)
 ![No root](https://img.shields.io/badge/root-not%20required-22c55e?style=flat-square)
 
-[**下载 APK**](https://github.com/mf9593/Qodroid/releases/latest) · [**下载页**](https://mf9593.github.io/Qodroid/) · [**使用文档（英文）**](https://mf9593.github.io/Qodroid/docs/guide/) · [**上游 Podroid**](https://github.com/ExTV/Podroid)
+[**真机运行**](#真机运行) · [**AuroraVM 从源码构建**](https://github.com/qmdq/AuroraVM/blob/test/README.md#从源码构建) · [**实验分支**](https://github.com/qmdq/AuroraVM/tree/test) · [**上游使用指南（英文）**](https://mf9593.github.io/Qodroid/docs/guide/)
 
 </div>
+
+## 真机运行
+
+下面的画面来自魅族 21 上运行的 Windows 11 ARM64。任务管理器显示 QEMU NVMe 控制器与 VirtIO GPU，后者由 Neptune 实验配置提供。
+
+![魅族 21 运行 Windows 11 ARM64，任务管理器显示 QEMU NVMe 和 VirtIO GPU](img/auroravm-win11-task-manager.png)
+
+<details>
+<summary>查看同一实验配置的 Windows 11 锁屏</summary>
+
+![魅族 21 上的 Windows 11 ARM64 锁屏](img/auroravm-win11-lock-screen.png)
+
+</details>
+
+[显示验证记录](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/2026-12-29-neptune-turnip-mask.md) · [ARM64 Windows 实验盘和 TPM 2.0](https://github.com/qmdq/AuroraVM/blob/test/tests/aurorajit/windows/README.md)
 
 ## 界面预览
 
@@ -48,19 +59,17 @@ Qodroid 是 [ExTV/Podroid](https://github.com/ExTV/Podroid) 的修改版（GPL v
   </tr>
 </table>
 
-<sub>截图为中文界面；应用内可切换英文。</sub>
+<sub>早期 Qodroid 界面截图。应用内可切换英文。</sub>
 
 ## 这是什么
 
-Qodroid 是一台跑在 Android 手机里的完整虚拟机，不是 chroot，也不是 proot。
-
-它基于 [ExTV/Podroid](https://github.com/ExTV/Podroid) 修改而来（GPL v2，包名 `com.pxkf.qodroid`），在 arm64 手机上运行带独立内核的 Alpine Linux。Podman / Docker / LXC 的行为与服务器一致；也可以加载自己的 x86 磁盘镜像，启动 Windows 虚拟机。内置终端、X11 / VNC 桌面查看器与容器管理，开箱即用。
+Windows 虚拟机可通过 UEFI 启动自有磁盘镜像。Linux 客机带独立内核，可运行 Alpine 和 Podman、Docker 或 LXC。应用提供终端、X11 / VNC、磁盘管理和备份功能。项目沿用 GPL v2，源自 [Qodroid](https://github.com/mf9593/Qodroid) 和 [Podroid](https://github.com/ExTV/Podroid)。
 
 ## 核心特性
 
 - **真实的 Linux VM**：Alpine Linux + 自编译内核，支持 `apk` 包管理，系统与数据可持久化。
-- **Windows 虚拟机**：加载自有磁盘镜像（Windows 11 ARM64 / x86_64），UEFI 固件 + virtio 存储，内置 VNC 桌面查看器。
-- **henge 近原生加速（默认）**：guest ARM64 指令 1:1 直译后直接跑在宿主核心上，无需 root、无需 `/dev/kvm`，任何 ARM64 设备可用。宿主性能比：单核 ~40–50%、4 线程 ~50%（sysbench，4 vCPU / 4 GB guest）。
+- **Windows 虚拟机**：加载自有 ARM64 或 x86_64 磁盘镜像，支持 UEFI 和应用内 VNC 桌面。魅族 21 的 ARM64 实验配置已使用 NVMe 启动到桌面。
+- **ARM64 动态翻译**：HengE 在 ARM64 手机上运行 ARM64 客机。实验分支记录 CPU 和磁盘基准、适用配置及已知限制。
 - **三引擎可选**：henge（默认）/ QEMU TCG（兼容模式）；支持 pKVM 的设备可切换到 AVF 硬件加速。
 - **内置终端**：完整 xterm-256color，100+ 配色主题与多种等宽字体，实时调整窗口大小，快捷键齐全。
 - **X11 / VNC 桌面**：在应用内查看 Linux 图形界面，支持触摸、触摸板、键盘、鼠标与音频。

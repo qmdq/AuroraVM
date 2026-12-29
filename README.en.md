@@ -4,24 +4,35 @@
 
 <div align="center">
 
-<img src="docs/qodroid-logo.png" alt="Qodroid" width="112" />
+# AuroraVM
 
-# Qodroid
+**Run Windows 11 ARM64 and Linux virtual machines on ARM64 Android phones without root.**
 
-**Run real Linux and Windows virtual machines on your Android phone — no root required.**
-
-Qodroid is a modified fork of [ExTV/Podroid](https://github.com/ExTV/Podroid) (GPL v2, package `com.pxkf.qodroid`). It runs a real Alpine Linux VM with its own kernel on arm64 phones, and boots Windows 11 ARM64 from your own disk image.
-
-The default engine is **henge**, an ARM64→ARM64 accelerator that translates guest code 1:1 and runs it directly on the phone's cores — no root and no `/dev/kvm`. On a Snapdragon 8 Elite it reaches about **40–50% of native single-core** and **50% at 4 threads**, several times faster than pure software emulation. Engine patches are open (GPL-2.0) at [mf9593/qemu-henge](https://github.com/mf9593/qemu-henge).
+AuroraVM builds on Qodroid and Podroid. QEMU and HengE dynamically translate ARM64 guest code for the phone's CPU. Bring your own system image and use the in-app desktop viewer or terminal to control the guest.
 
 [![License: GPL v2](https://img.shields.io/badge/license-GPLv2-blue?style=flat-square)](LICENSE)
 ![Android 8+](https://img.shields.io/badge/Android-8%2B-3DDC84?style=flat-square&logo=android&logoColor=white)
 ![arm64](https://img.shields.io/badge/arch-arm64-orange?style=flat-square)
 ![No root](https://img.shields.io/badge/root-not%20required-22c55e?style=flat-square)
 
-[**Download APK**](https://github.com/mf9593/Qodroid/releases/latest) · [**Website**](https://mf9593.github.io/Qodroid/) · [**Documentation**](https://mf9593.github.io/Qodroid/docs/guide/) · [**Upstream Podroid**](https://github.com/ExTV/Podroid)
+[**Running on a phone**](#running-on-a-meizu-21) · [**Build AuroraVM from source**](https://github.com/qmdq/AuroraVM/blob/test/README.en.md#build-from-source) · [**Experimental branch**](https://github.com/qmdq/AuroraVM/tree/test) · [**Upstream user guide**](https://mf9593.github.io/Qodroid/docs/guide/)
 
 </div>
+
+## Running on a Meizu 21
+
+These screenshots show Windows 11 ARM64 running on a Meizu 21. Task Manager shows the QEMU NVMe controller and the VirtIO GPU provided by the experimental Neptune configuration.
+
+![Windows 11 ARM64 on a Meizu 21 with QEMU NVMe and VirtIO GPU in Task Manager](img/auroravm-win11-task-manager.png)
+
+<details>
+<summary>See the Windows 11 lock screen on the same experimental configuration</summary>
+
+![Windows 11 ARM64 lock screen on a Meizu 21](img/auroravm-win11-lock-screen.png)
+
+</details>
+
+[Display validation report](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/2026-12-29-neptune-turnip-mask.md) · [ARM64 Windows lab image and TPM 2.0](https://github.com/qmdq/AuroraVM/blob/test/tests/aurorajit/windows/README.md)
 
 ## Screenshots
 
@@ -48,19 +59,17 @@ The default engine is **henge**, an ARM64→ARM64 accelerator that translates gu
   </tr>
 </table>
 
-<sub>Screenshots show the Chinese UI; English is available in the app.</sub>
+<sub>Earlier Qodroid interface in Chinese. English is available in the app.</sub>
 
 ## What is this?
 
-Qodroid is a full virtual machine that runs on your Android phone — not a chroot, and not proot.
-
-It is based on [ExTV/Podroid](https://github.com/ExTV/Podroid) (GPL v2, package `com.pxkf.qodroid`) and runs Alpine Linux with its own kernel on arm64 phones. Podman / Docker / LXC behave just like they do on a server, and you can boot Windows 11 ARM64 (or an x86_64 image) from your own disk. A built-in terminal, X11 / VNC desktop viewer, and container management are ready out of the box.
+Boot your own Windows disk image with UEFI, or run an Alpine Linux guest with its own kernel and Podman, Docker, or LXC. The app includes a terminal, X11 and VNC viewers, disk management, and backup tools. AuroraVM is licensed under GPL v2 and builds on [Qodroid](https://github.com/mf9593/Qodroid) and [Podroid](https://github.com/ExTV/Podroid).
 
 ## Features
 
 - **A real Linux VM**: Alpine Linux with a custom kernel, `apk` package management, and persistent system and data.
-- **Windows VM**: boot Windows 11 ARM64 (or an x86_64 image) from your own disk with UEFI firmware, virtio storage, and the built-in VNC desktop viewer.
-- **Near-native henge acceleration (default)**: guest ARM64 code is translated 1:1 and executed directly on the host cores — no root, no `/dev/kvm`, any ARM64 device. ~40–50% of native single-core and ~50% at 4 threads (sysbench, 4 vCPU / 4 GB guest).
+- **Windows VMs** boot your own ARM64 or x86_64 disk image with UEFI and an in-app VNC desktop. The ARM64 lab configuration booted to the desktop with NVMe on a Meizu 21.
+- **ARM64 dynamic translation** runs ARM64 guests on ARM64 phones with HengE. The experimental branch documents CPU and storage benchmarks, tested configurations, and known limits.
 - **Three engines**: henge (default), QEMU TCG (compatibility mode), and AVF hardware acceleration on devices that ship pKVM.
 - **Built-in terminal**: full xterm-256color, 100+ color themes and a range of monospace fonts, live resize, and a complete shortcut bar.
 - **X11 / VNC desktop**: view Linux GUI apps inside the app with touch, trackpad, keyboard, mouse, and audio.
