@@ -1,0 +1,259 @@
+--- a/accel/henge/engine/core/machine.h
++++ b/accel/henge/engine/core/machine.h
+@@ -4,6 +4,7 @@
+ #include <TargetConditionals.h>
+ #include <pthread.h>
+ #include <stdint.h>
++#include <stdlib.h>
+ 
+ #include "cpu.h"
+ #include "aot.h"
+@@ -300,6 +301,8 @@
+     /* Recent block PCs for this vCPU's fault reports (pc | el). */
+     uint64_t recent_blocks[16];
+     unsigned recent_block_head;
++    /* Single writer per vCPU; the stats printer reads these concurrently. */
++    uint64_t tb_lookup_hits, tb_lookup_misses;
+ } HvPerCpu;
+ 
+ #define HV_REQ_TLB_ALL 1u   /* drop the whole TLB and branch cache */
+@@ -492,6 +495,9 @@
+     pthread_cond_t big_cv;
+     uint64_t big_next, big_serving;
+     int stats_interval;  /* seconds between --stats lines, 0 = off */
++#define HV_DISPATCH_LOOKUP_STATS 1
++    int tb_lookup_stats;
++    int live_trace_env, trace_auth, trace_timer, trace_wfi_publish;
+     /* --profile: host PCs of the CPU thread sampled every millisecond, drained by the stats line. */
+     uint64_t *prof;
+     uint32_t prof_head, prof_tail;
+@@ -580,6 +586,12 @@
+     return NULL;
+ }
+ 
++/* These diagnostic options normally stay constant for a machine's lifetime. */
++static inline int hv_auth_trace_enabled(const HvMachine *m)
++{
++    return m->live_trace_env ? getenv("HENGE_AUTH_TRACE") != NULL : m->trace_auth;
++}
++
+ int hv_machine_init(HvMachine *m, size_t jit_bytes);
+ /* The same with JIT memory the host provides (iOS: the region a debugger granted and its writable alias). */
+ int hv_machine_init_jit(HvMachine *m, void *rx, void *rw, size_t jit_bytes);
+--- a/accel/henge/engine/core/machine.c
++++ b/accel/henge/engine/core/machine.c
+@@ -53,6 +53,13 @@
+ }
+ 
+ static int init_rest(HvMachine *m) {
++    const char *live_trace = getenv("HV_TRACE_ENV_LIVE");
++    m->live_trace_env = live_trace && !strcmp(live_trace, "1");
++    m->trace_auth = getenv("HENGE_AUTH_TRACE") != NULL;
++    m->trace_timer = getenv("HV_CVAL_COUNT") != NULL;
++    m->trace_wfi_publish = getenv("HV_WFI_PUBLISH") != NULL;
++    const char *lookup_stats = getenv("HV_TB_LOOKUP_STATS");
++    m->tb_lookup_stats = !lookup_stats || strcmp(lookup_stats, "0");
+     const char *regmap = getenv("HV_AURORA_REGMAP");
+     m->register_residency = regmap && !strcmp(regmap, "1");
+     const char *fast_dispatch = getenv("HV_AURORA_DISPATCH");
+--- a/accel/henge/engine/core/dispatch.c
++++ b/accel/henge/engine/core/dispatch.c
+@@ -649,6 +649,15 @@
+     aot_ctab_note(m, s->gsig, va);
+     aot_insert(m, s, va, flags);
+     pthread_rwlock_unlock(&m->aot_rw);
++}
++
++static inline void tb_lookup_record(HvMachine *m, uint64_t *counter)
++{
++    if (m->stats_interval && m->tb_lookup_stats) {
++        /* Only this vCPU writes the counter. Avoid an atomic RMW. */
++        uint64_t count = __atomic_load_n(counter, __ATOMIC_RELAXED);
++        __atomic_store_n(counter, count + 1, __ATOMIC_RELAXED);
++    }
+ }
+ 
+ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags,
+@@ -687,7 +696,10 @@
+         }
+     }
+     if (c && c->pa == pa && c->flags == flags && c->ram->size &&
+-        c->ram_epoch == c->ram->epoch && c->ram->page_gen[c->pg] == c->gen) return c;
++        c->ram_epoch == c->ram->epoch && c->ram->page_gen[c->pg] == c->gen) {
++        tb_lookup_record(m, &cpu->pc_state->tb_lookup_hits);
++        return c;
++    }
+     if (c && c->pa == pa && c->flags == flags && c->ram_epoch != c->ram->epoch) {
+         /* The window moved on under a block that was translated from it.  The
+            fast path above refuses it; count how often that refusal mattered. */
+@@ -701,9 +713,11 @@
+     uint32_t gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
+     HvBlock *b = find(m, h, va, pa, flags, gen);
+     if (b) {
++        tb_lookup_record(m, &cpu->pc_state->tb_lookup_hits);
+         jc[j].va = va, jc[j].b = b;
+         return b;
+     }
++    tb_lookup_record(m, &cpu->pc_state->tb_lookup_misses);
+ 
+     uint8_t *claim = NULL;
+     int contested = 0;
+@@ -812,7 +826,7 @@
+     aot_note(m, code, nb.ninsns, nb.flags);
+     if (m->gen_checks && nb.jit_gen != __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST))
+         fprintf(stderr, "hengevm: cpu %u translated across a flush: gen %u to %u, placed at rx+%llx, used %llx, active %d\n", cpu->index, nb.jit_gen, m->jit_gen, (unsigned long long)(nb.code - m->jit.base) * 4, (unsigned long long)m->jit.used * 4, cpu->pc_state->active);
+-    if (getenv("HENGE_AUTH_TRACE") && nb.va >= 0xffff800080023000ull && nb.va < 0xffff800080026000ull) {
++    if (hv_auth_trace_enabled(m) && nb.va >= 0xffff800080023000ull && nb.va < 0xffff800080026000ull) {
+         static int n;
+         if (n++ < 20)
+             fprintf(stderr, "trans-va: va=%llx ninsns=%u nwords=%u\n",
+@@ -1195,7 +1209,7 @@
+                     (hv_irq_line(cpu, 0) ? 1 : 0) | (hv_irq_line(cpu, 1) ? 2 : 0), 0);
+         /* site=4 实验（HV_WFI_PUBLISH=1）：把刚读到的权威电平顺手 publish 进 copy。
+            copy 仍是纯启发输入，不参与任何状态决策。 */
+-        if (getenv("HV_WFI_PUBLISH")) {
++        if (m->live_trace_env ? getenv("HV_WFI_PUBLISH") != NULL : m->trace_wfi_publish) {
+             __atomic_store_n(&p->irq_line, hv_irq_line(cpu, 0) ? 1 : 0, __ATOMIC_RELEASE);
+             __atomic_store_n(&p->fiq_line, hv_irq_line(cpu, 1) ? 1 : 0, __ATOMIC_RELEASE);
+         }
+@@ -1380,6 +1394,19 @@
+             100.0 * (double)(s->wfi_ticks - last.wfi_ticks) / (double)(now - last_t), RATE(block_flushes), RATE(flush_smc),
+             RATE(flush_ic), RATE(flush_full), m->nblocks, (double)m->jit.used * 4 / (1 << 20), (unsigned long long)s->flush_full, RATE(chained), RATE(ijc_fills) / 1e3, RATE(ijc_resets), cpu->el,
+             (unsigned long long)cpu->pc);
++    if (m->tb_lookup_stats) {
++        uint64_t hits = 0, misses = 0;
++        for (int i = 0; i < m->ncpus && i < HV_MAX_CPUS; ++i) {
++            HvPerCpu *p = &m->percpu[i];
++            hits += __atomic_load_n(&p->tb_lookup_hits, __ATOMIC_RELAXED);
++            misses += __atomic_load_n(&p->tb_lookup_misses, __ATOMIC_RELAXED);
++        }
++        /* Cumulative counters include initial dispatch probes. Retry probes
++         * count again; direct chaining and generated IJC hits bypass lookup. */
++        fprintf(stderr, "  tb-lookup: hits %llu misses %llu capacity-mib %zu\n",
++                (unsigned long long)hits, (unsigned long long)misses,
++                m->jit.capacity * sizeof(uint32_t) / (1u << 20));
++    }
+     fprintf(stderr, "  aurora: guest-insns %.1fM/s (block-entry estimate)",
+             RATE(guest_insns) / 1e6);
+     for (int ci = 0; ci < m->ncpus && ci < HV_MAX_CPUS; ci++)
+@@ -2161,7 +2188,7 @@
+             fprintf(stderr, "hengevm: cpu %u entering %p (rx+%llx, used %llx) for va %llx: block gen %u, now %u, maker %u\n", cpu->index, (void *)b->code, (unsigned long long)(b->code - m->jit.base) * 4, (unsigned long long)m->jit.used * 4, (unsigned long long)b->va, b->jit_gen, m->jit_gen, b->maker);
+         {
+             int inw = (cpu->pc >= 0xffff8000810a7000ull && cpu->pc < 0xffff8000810a7700ull) || cpu->pc == 0xffff8000800244e8ull;
+-            if (inw && getenv("HENGE_AUTH_TRACE")) {
++            if (inw && hv_auth_trace_enabled(m)) {
+                 static int n;
+                 if (n++ < 30)
+                     fprintf(stderr, "blk-enter: pc=%llx sp=%llx spsel=%u\n",
+@@ -2190,7 +2217,7 @@
+                 aurora_reported = 1;
+                 fprintf(stderr, "aurorajit: executed stats-v9 split-wx\n");
+             }
+-            if (inw && getenv("HENGE_AUTH_TRACE")) {
++            if (inw && hv_auth_trace_enabled(m)) {
+                 static int n;
+                 if (n++ < 30)
+                     fprintf(stderr, "blk-exit: pc=%llx sp=%llx spsel=%u reason=%d\n",
+--- a/accel/henge/engine/core/exception.c
++++ b/accel/henge/engine/core/exception.c
+@@ -26,7 +26,7 @@
+     unsigned ci = cpu->index < HV_MAX_CPUS ? cpu->index : 0;
+     int changed = cpu->sp_el0 != last0[ci];
+     last0[ci] = cpu->sp_el0;
+-    if (getenv("HENGE_AUTH_TRACE") && changed && n++ < 200)
++    if (hv_auth_trace_enabled(cpu->m) && changed && n++ < 200)
+         fprintf(stderr, "sp-trace[%s]: el=%u spsel=%u sp=%llx sp0=%llx sp1=%llx\n",
+                 tag, cpu->el, cpu->spsel,
+                 (unsigned long long)cpu->sp, (unsigned long long)cpu->sp_el0,
+@@ -77,7 +77,7 @@
+     }
+     if (type == HV_EXC_SYNC) {
+         cpu->m->stats.exceptions++;
+-        if (getenv("HENGE_AUTH_TRACE")) {
++        if (hv_auth_trace_enabled(cpu->m)) {
+             static int n;
+             if (n++ < 30)
+                 fprintf(stderr, "sync-exc: pc=%llx far=%llx esr=%08x sp0=%llx sp=%llx spsel=%u el=%u\n",
+--- a/accel/henge/engine/core/sysreg.c
++++ b/accel/henge/engine/core/sysreg.c
+@@ -316,13 +316,13 @@
+     case R(3, 2, 0, 0, 0): cpu->csselr_el1 = v & 0xf; return 0;
+     case R(3, 3, 14, 2, 0):
+         cpu->cntp_cval = counter() + (uint64_t)(int64_t)(int32_t)v;
+-        if (getenv("HV_CVAL_COUNT"))
++        if (cpu->m->live_trace_env ? getenv("HV_CVAL_COUNT") != NULL : cpu->m->trace_timer)
+             fprintf(stderr, "henge-ptval: cpu%u val=%llx pc=%llx\n",
+                     cpu->index, (unsigned long long)v, (unsigned long long)cpu->pc);
+         break;
+     case R(3, 3, 14, 2, 1):
+         cpu->cntp_ctl = v & 3;
+-        if (getenv("HV_CVAL_COUNT"))
++        if (cpu->m->live_trace_env ? getenv("HV_CVAL_COUNT") != NULL : cpu->m->trace_timer)
+             fprintf(stderr, "henge-pctl: cpu%u ctl=%llx pc=%llx\n",
+                     cpu->index, (unsigned long long)cpu->cntp_ctl, (unsigned long long)cpu->pc);
+         break;
+@@ -341,7 +341,7 @@
+         break;
+     case R(3, 3, 14, 3, 1):
+         cpu->cntv_ctl = v & 3;
+-        if (getenv("HV_CVAL_COUNT"))
++        if (cpu->m->live_trace_env ? getenv("HV_CVAL_COUNT") != NULL : cpu->m->trace_timer)
+             fprintf(stderr, "henge-ctl: cpu%u ctl=%llx pc=%llx\n",
+                     cpu->index, (unsigned long long)cpu->cntv_ctl, (unsigned long long)cpu->pc);
+         break;
+--- a/accel/henge/engine/devices/gicv3.c
++++ b/accel/henge/engine/devices/gicv3.c
+@@ -272,7 +272,7 @@
+         int i = hppi_ex(g, c, 1, NULL, &grp);
+         HvPerCpu *p = &g->m->percpu[c];
+         int irq = i != SPURIOUS && grp == 1, fiq = i != SPURIOUS && grp == 0;
+-        if (!g->m->shadow && getenv("HENGE_AUTH_TRACE") && c == 0) {
++        if (!g->m->shadow && hv_auth_trace_enabled(g->m) && c == 0) {
+             static int last_line = -1, last_hppi = -2, n;
+             if (n < 60 && (irq != last_line || i != last_hppi)) {
+                 n++;
+@@ -296,7 +296,7 @@
+         }
+         __atomic_store_n(&p->irq_line, irq, __ATOMIC_RELEASE);
+         __atomic_store_n(&p->fiq_line, fiq, __ATOMIC_RELEASE);
+-        if (!g->m->shadow && getenv("HENGE_AUTH_TRACE") && c == 0 && irq) {
++        if (!g->m->shadow && hv_auth_trace_enabled(g->m) && c == 0 && irq) {
+             static int n;
+             static uint64_t seq;
+             int back;
+@@ -356,7 +356,7 @@
+     HvGicCpu *k = &g->cpu[c];
+     if (i < 32) {
+         hv_gicv3_ppi_taken[c]++;
+-        if (!g->m->shadow && getenv("HENGE_AUTH_TRACE")) {
++        if (!g->m->shadow && hv_auth_trace_enabled(g->m)) {
+             static int n;
+             if (n++ < 6)
+                 fprintf(stderr, "auth-ack: cpu%d intid=%d taken=%llu\n",
+@@ -422,7 +422,7 @@
+     HvGicCpu *k = &g->cpu[c];
+     switch (reg) {
+     case R(3, 0, 4, 6, 0):
+-        if (!m->shadow && getenv("HENGE_AUTH_TRACE"))
++        if (!m->shadow && hv_auth_trace_enabled(m))
+             fprintf(stderr, "auth-pmr: cpu%d <- 0x%llx\n", c, (unsigned long long)v);
+         k->pmr = v & 0xff; break;
+     case R(3, 0, 12, 12, 1): case R(3, 0, 12, 8, 1): end_of_interrupt(g, c, (int)(v & 0xffffff)); break; /* EOIR1/0 */
+@@ -438,7 +438,7 @@
+     case R(3, 0, 12, 9, 0): k->ap1r = (uint32_t)v; break;
+     case R(3, 0, 12, 11, 5): case R(3, 0, 12, 11, 6): case R(3, 0, 12, 11, 7): { /* SGI1R, ASGI1R, SGI0R */
+         hv_gicv3_sgi_sent++;
+-        if (!m->shadow && getenv("HENGE_AUTH_TRACE"))
++        if (!m->shadow && hv_auth_trace_enabled(m))
+             fprintf(stderr, "auth-sgi-write: from cpu%d reg=%x v=%llx\n",
+                     c, reg, (unsigned long long)v);
+         int intid = (v >> 24) & 0xf;
+@@ -450,7 +450,7 @@
+             int hit = irm ? t != c : aff == (mp >> 8) && rs == (mp & 0xff) >> 4 && ((v >> (mp & 0xf)) & 1);
+             if (hit) {
+                 hv_gicv3_sgi_accept[t]++;
+-                if (!g->m->shadow && getenv("HENGE_AUTH_TRACE"))
++                if (!g->m->shadow && hv_auth_trace_enabled(g->m))
+                     fprintf(stderr, "auth-sgi: target cpu%d intid=%d\n", t, intid);
+                 g->cpu[t].latch[intid] = 1;
+                 hv_gicv3_sgi_targets[t]++;
