@@ -1,0 +1,11 @@
+--- a/accel/henge/henge-cpu.c
++++ b/accel/henge/henge-cpu.c
+@@ -487,6 +487,6 @@
+                        (reg & 7) == 1;
+ 
+-    /* ICC op 直方图：SGI1R 到底在不在、什么编码，用计数说话。 */
+-    {
++    /* Keep diagnostic counters and stderr I/O off the BQL path by default. */
++    if (henge_tracing(HENGE_TRACE_SYSREG)) {
+         static uint64_t icc_ops[8];
+         unsigned crn = (reg >> 7) & 15, crm = (reg >> 3) & 15, op2 = reg & 7;
