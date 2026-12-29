@@ -1,0 +1,13 @@
+diff --git a/hw/display/virtio-gpu-rutabaga.c b/hw/display/virtio-gpu-rutabaga.c
+--- a/hw/display/virtio-gpu-rutabaga.c
++++ b/hw/display/virtio-gpu-rutabaga.c
+@@ -1135,7 +1135,9 @@
+ }
+ 
+ static const Property virtio_gpu_rutabaga_properties[] = {
++    DEFINE_PROP_BIT64("venus", VirtIOGPURutabaga, capset_mask,
++                      RUTABAGA_CAPSET_VENUS, false),
+     DEFINE_PROP_BIT64("gfxstream-vulkan", VirtIOGPURutabaga, capset_mask,
+                       RUTABAGA_CAPSET_GFXSTREAM_VULKAN, false),
+     DEFINE_PROP_BIT64("cross-domain", VirtIOGPURutabaga, capset_mask,
+                       RUTABAGA_CAPSET_CROSS_DOMAIN, false),
