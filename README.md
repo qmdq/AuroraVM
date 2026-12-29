@@ -15,7 +15,7 @@ AuroraVM 基于 Qodroid 和 Podroid，使用 QEMU 和 HengE 将 ARM64 客机代�
 ![arm64](https://img.shields.io/badge/arch-arm64-orange?style=flat-square)
 ![No root](https://img.shields.io/badge/root-not%20required-22c55e?style=flat-square)
 
-[**真机运行**](#真机运行) · [**AuroraVM 从源码构建**](https://github.com/qmdq/AuroraVM/blob/test/README.md#从源码构建) · [**实验分支**](https://github.com/qmdq/AuroraVM/tree/test) · [**上游使用指南（英文）**](https://mf9593.github.io/Qodroid/docs/guide/)
+[**真机运行**](#真机运行) · [**QEMU 优化**](#qemu-优化与实测) · [**AuroraVM 从源码构建**](https://github.com/qmdq/AuroraVM/blob/test/README.md#从源码构建) · [**实验分支**](https://github.com/qmdq/AuroraVM/tree/test) · [**上游使用指南（英文）**](https://mf9593.github.io/Qodroid/docs/guide/)
 
 </div>
 
@@ -33,6 +33,15 @@ AuroraVM 基于 Qodroid 和 Podroid，使用 QEMU 和 HengE 将 ARM64 客机代�
 </details>
 
 [显示验证记录](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/2026-12-29-neptune-turnip-mask.md) · [ARM64 Windows 实验盘和 TPM 2.0](https://github.com/qmdq/AuroraVM/blob/test/tests/aurorajit/windows/README.md)
+
+## QEMU 优化与实测
+
+AuroraVM 的实验分支在 QEMU 11.1.3 上改进了 HengE 的 ARM64 翻译、NVMe 块 I/O 和桌面显示。以下数据来自魅族 21 上各自独立的对照。
+
+- **CPU 与 JIT**。移出热路径中的诊断查询，减少翻译块分派开销。r0047 对比 r0045，4 vCPU 并行计算吞吐提高 **8.0%**，6 vCPU 同一夹具下降 **12.6%**。可选的 JIT 发布优化在 8 个指令字微基准中将耗时从 **765 降到 404 ns/op**，该实验默认关闭。 [CPU 对照](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/2026-12-27-cpu-performance-r0047.md) · [JIT 发布对照](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/windows-arm64-desktop-latency.md)
+- **NVMe 小块读**。宿主页缓存命中时，非阻塞读取可以省去线程池往返。WinPE 的缓存热 4 KiB QD1 三轮中位数中，读吞吐从 **6.40 增至 8.67 MiB/s**，读 P99 从 **1.54 降到 0.72 ms**。已分配区域的 RAW 对照与 QCOW2 的 QD1 基线相近。 [随机读写对照](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/2026-12-26-random-4k.md) · [RAW 对照](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/2026-12-26-disk-io-round2.md#5-夹具修正与-raw)
+- **NVMe 并发写**。块 I/O 可按完成队列分派给多个工作线程。r0044 的 4 KiB QD32 单轮对照中，1 个与 4 个工作线程的写吞吐分别为 **21.13 和 27.13 MB/s**，写 P99 从 **26.63 降到 13.10 ms**，读吞吐下降约 **11%**。 [队列与线程对照](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/2026-12-27-nvme-block-workers.md)
+- **桌面与 GPU**。ramfb 比较帧缓冲，只推送变化的行段。Neptune 实验配置通过 VirtIO GPU、DXVK 和 Turnip 使用手机 GPU，已验证 Windows ARM64 的 D3D11 硬件读回与 Vulkan `vkcube`。锁屏遮罩修复后三轮像素读回均无错误。 [帧缓冲更新](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/2026-12-26-display-path.md) · [GPU 实测](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/2026-12-28-venus-win11.md) · [像素验证](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/2026-12-29-neptune-turnip-mask.md)
 
 ## 界面预览
 

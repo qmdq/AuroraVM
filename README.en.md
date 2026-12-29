@@ -15,7 +15,7 @@ AuroraVM builds on Qodroid and Podroid. QEMU and HengE dynamically translate ARM
 ![arm64](https://img.shields.io/badge/arch-arm64-orange?style=flat-square)
 ![No root](https://img.shields.io/badge/root-not%20required-22c55e?style=flat-square)
 
-[**Running on a phone**](#running-on-a-meizu-21) · [**Build AuroraVM from source**](https://github.com/qmdq/AuroraVM/blob/test/README.en.md#build-from-source) · [**Experimental branch**](https://github.com/qmdq/AuroraVM/tree/test) · [**Upstream user guide**](https://mf9593.github.io/Qodroid/docs/guide/)
+[**Running on a phone**](#running-on-a-meizu-21) · [**QEMU optimizations**](#qemu-optimizations-and-measurements) · [**Build AuroraVM from source**](https://github.com/qmdq/AuroraVM/blob/test/README.en.md#build-from-source) · [**Experimental branch**](https://github.com/qmdq/AuroraVM/tree/test) · [**Upstream user guide**](https://mf9593.github.io/Qodroid/docs/guide/)
 
 </div>
 
@@ -33,6 +33,15 @@ These screenshots show Windows 11 ARM64 running on a Meizu 21. Task Manager show
 </details>
 
 [Display validation report](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/2026-12-29-neptune-turnip-mask.md) · [ARM64 Windows lab image and TPM 2.0](https://github.com/qmdq/AuroraVM/blob/test/tests/aurorajit/windows/README.md)
+
+## QEMU optimizations and measurements
+
+AuroraVM's experimental branch builds on QEMU 11.1.3 with changes to HengE ARM64 translation, NVMe block I/O, and desktop display. The following results come from separate comparisons on a Meizu 21.
+
+- **CPU and JIT.** Moving diagnostic lookups out of hot paths reduces translation block dispatch overhead. In the r0047 versus r0045 compute benchmark, throughput rose **8.0%** with 4 vCPUs and fell **12.6%** with 6 vCPUs. An optional JIT code publication mode reduced the eight-instruction-word microbenchmark from **765 to 404 ns/op**. The mode is off by default. [CPU comparison](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/2026-12-27-cpu-performance-r0047.md) · [JIT code publication](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/windows-arm64-desktop-latency.md)
+- **Small NVMe reads.** Nonblocking reads can skip a worker round trip on a host page cache hit. In a three-run WinPE comparison of warm-cache 4 KiB QD1 reads, median throughput rose from **6.40 to 8.67 MiB/s**, and median read P99 fell from **1.54 to 0.72 ms**. A separate RAW comparison over already allocated blocks gave results close to the QCOW2 QD1 baseline. [Random I/O comparison](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/2026-12-26-random-4k.md) · [RAW comparison](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/2026-12-26-disk-io-round2.md#5-夹具修正与-raw)
+- **Concurrent NVMe writes.** Block I/O can be distributed to workers by completion queue. In one r0044 run per configuration at 4 KiB QD32, one to four workers raised write throughput from **21.13 to 27.13 MB/s** and lowered write P99 from **26.63 to 13.10 ms**. Read throughput fell by about **11%**. [Queue and worker comparison](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/2026-12-27-nvme-block-workers.md)
+- **Desktop and GPU.** ramfb compares framebuffer rows and sends only the changed regions. The experimental Neptune build uses VirtIO GPU, DXVK, and Turnip to render on the phone's GPU. Windows ARM64 completed a D3D11 hardware readback and Vulkan `vkcube`. All three pixel readback runs passed after the lock screen mask fix. [Framebuffer updates](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/2026-12-26-display-path.md) · [GPU device test](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/2026-12-28-venus-win11.md) · [Pixel validation](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/2026-12-29-neptune-turnip-mask.md)
 
 ## Screenshots
 
