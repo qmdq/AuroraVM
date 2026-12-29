@@ -1,0 +1,79 @@
+--- a/hw/intc/arm_gicv3_redist.c
++++ b/hw/intc/arm_gicv3_redist.c
+@@ -12,6 +12,8 @@
+ #include "qemu/osdep.h"
+ #include "system/henge-engine.h"
+ #include "qemu/log.h"
++#include "qemu/rcu.h"
++#include "system/memory_cached.h"
+ #include "trace.h"
+ #include "gicv3_internal.h"
+ 
+@@ -125,6 +127,50 @@
+         /* LPIs and vLPIs are always non-secure Grp1 interrupts */
+         hpp->grp = GICV3_G1NS;
+     }
++}
++
++/*
++ * Acknowledge can clear the highest pending LPI and rescan the entire table.
++ * Resolve an ordinary RAM table once and skip empty words. Keep byte
++ * transactions for tables that cross a mapping or cannot be read as RAM.
++ */
++static bool update_for_ram_lpis(GICv3CPUState *cs, uint64_t ptbase,
++                                uint64_t ctbase, uint32_t end, bool ds,
++                                PendingIrq *hpp)
++{
++    const uint32_t start = GICV3_LPI_INTID_START / 8;
++    uint64_t pending[16];
++    MemoryRegionCache cache;
++    uint32_t size = end - start;
++    bool direct;
++
++    if (end <= start || size % sizeof(pending[0]) ||
++        getenv("HENGE_LPI_BYTE_SCAN")) {
++        return false;
++    }
++
++    RCU_READ_LOCK_GUARD();
++    direct = address_space_cache_init(&cache, &cs->gic->dma_as,
++                                      ptbase + start, size, false) == size &&
++             cache.ptr && memory_region_is_ram(cache.mrs.mr);
++    if (direct) {
++        for (uint32_t off = 0; off < size; off += sizeof(pending)) {
++            uint32_t bytes = MIN(sizeof(pending), size - off);
++
++            address_space_read_cached(&cache, off, pending, bytes);
++            for (uint32_t word = 0; word < bytes / sizeof(pending[0]); word++) {
++                uint64_t bits = le64_to_cpu(pending[word]);
++                uint32_t irq = (start + off + word * sizeof(pending[0])) * 8;
++
++                while (bits) {
++                    update_for_one_lpi(cs, irq + ctz64(bits), ctbase, ds, hpp);
++                    bits &= bits - 1;
++                }
++            }
++        }
++    }
++    address_space_cache_destroy(&cache);
++    return direct;
+ }
+ 
+ /**
+@@ -160,8 +206,15 @@
+     hpp->prio = 0xff;
+     hpp->nmi = false;
+ 
++    if (update_for_ram_lpis(cs, ptbase, ctbase, pendt_size / 8, ds, hpp)) {
++        return;
++    }
++
+     for (i = GICV3_LPI_INTID_START / 8; i < pendt_size / 8; i++) {
+-        address_space_read(as, ptbase + i, MEMTXATTRS_UNSPECIFIED, &pend, 1);
++        if (address_space_read(as, ptbase + i, MEMTXATTRS_UNSPECIFIED,
++                               &pend, 1) != MEMTX_OK) {
++            continue;
++        }
+         while (pend) {
+             bit = ctz32(pend);
+             update_for_one_lpi(cs, i * 8 + bit, ctbase, ds, hpp);
