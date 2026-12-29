@@ -1,0 +1,91 @@
+--- a/block/file-posix.c
++++ b/block/file-posix.c
+@@ -123,6 +123,11 @@
+ #define O_DIRECT O_DSYNC
+ #endif
+ 
++#if defined(__ANDROID__) && defined(__aarch64__) && \
++    defined(SYS_preadv2) && defined(RWF_NOWAIT)
++#define AURORA_HAVE_READ_NOWAIT 1
++#endif
++
+ #define FTYPE_FILE   0
+ #define FTYPE_CD     1
+ 
+@@ -183,6 +188,9 @@
+     bool force_alignment;
+     bool drop_cache;
+     bool check_cache_dropped;
++#ifdef AURORA_HAVE_READ_NOWAIT
++    bool read_nowait;
++#endif
+     struct {
+         uint64_t discard_nb_ok;
+         uint64_t discard_nb_failed;
+@@ -803,6 +811,9 @@
+             goto fail;
+         } else {
+             s->has_fallocate = true;
++#ifdef AURORA_HAVE_READ_NOWAIT
++            s->read_nowait = g_strcmp0(getenv("AURORA_FILE_READ_NOWAIT"), "1") == 0;
++#endif
+         }
+     } else {
+         if (!(S_ISCHR(st.st_mode) || S_ISBLK(st.st_mode))) {
+@@ -2566,6 +2577,33 @@
+ }
+ #endif
+ 
++#ifdef AURORA_HAVE_READ_NOWAIT
++/*
++ * Try a cached small read from the current coroutine. Never fall back to a
++ * synchronous preadv: cache misses and partial reads use the worker pool.
++ */
++static bool raw_try_read_nowait(BDRVRawState *s, uint64_t offset, uint64_t bytes,
++                                QEMUIOVector *qiov)
++{
++    if (!qatomic_read(&s->read_nowait) || (s->open_flags & O_DIRECT) ||
++        !bytes || bytes > 4096 || qiov->size != bytes) {
++        return false;
++    }
++
++    /* The 64-bit Android syscall passes the full offset in its low argument. */
++    ssize_t ret = syscall(SYS_preadv2, s->fd, qiov->iov,
++                          (unsigned long)qiov->niov, (unsigned long)offset,
++                          0UL, RWF_NOWAIT);
++    int error = ret < 0 ? errno : 0;
++
++    if (error == ENOSYS || error == EOPNOTSUPP) {
++        qatomic_set(&s->read_nowait, false);
++    }
++    trace_file_read_nowait(s->fd, offset, bytes, ret, error);
++    return ret >= 0 && (uint64_t)ret == bytes;
++}
++#endif
++
+ static int coroutine_fn GRAPH_RDLOCK
+ raw_co_prw(BlockDriverState *bs, int64_t *offset_ptr, uint64_t bytes,
+            QEMUIOVector *qiov, int type, int flags)
+@@ -2610,6 +2648,12 @@
+         goto out;
+ #endif
+     }
++
++#ifdef AURORA_HAVE_READ_NOWAIT
++    if (type == QEMU_AIO_READ && raw_try_read_nowait(s, offset, bytes, qiov)) {
++        return 0;
++    }
++#endif
+ 
+     acb = (RawPosixAIOData) {
+         .bs             = bs,
+--- a/block/trace-events
++++ b/block/trace-events
+@@ -198,6 +198,7 @@
+ curl_close(void) "close"
+ 
+ # file-posix.c
++file_read_nowait(int fd, uint64_t offset, uint64_t bytes, int64_t ret, int error) "fd %d offset %"PRIu64" bytes %"PRIu64" ret %"PRId64" errno %d"
+ file_copy_file_range(void *bs, int src, int64_t src_off, int dst, int64_t dst_off, int64_t bytes, int flags, int64_t ret) "bs %p src_fd %d offset %"PRIu64" dst_fd %d offset %"PRIu64" bytes %"PRIu64" flags %d ret %"PRId64
+ file_FindEjectableOpticalMedia(const char *media) "Matching using %s"
+ file_setup_cdrom(const char *partition) "Using %s as optical disc"
