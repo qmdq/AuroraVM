@@ -4,28 +4,24 @@
 
 <div align="center">
 
-<img src="docs/qodroid-logo.png" alt="Qodroid" width="112" />
+# AuroraVM
 
-# Qodroid
+**Run Windows 11 ARM64 and Linux virtual machines on ARM64 Android phones without root.**
 
-**Run real Linux and Windows virtual machines on your Android phone — no root required.**
-
-Qodroid is a modified fork of [ExTV/Podroid](https://github.com/ExTV/Podroid) (GPL v2, package `com.pxkf.qodroid`). It runs a real Alpine Linux VM with its own kernel on arm64 phones, and boots Windows 11 ARM64 from your own disk image.
-
-The default engine is **henge**, an ARM64→ARM64 accelerator that translates guest code 1:1 and runs it directly on the phone's cores — no root and no `/dev/kvm`. On a Snapdragon 8 Elite it reaches about **40–50% of native single-core** and **50% at 4 threads**, several times faster than pure software emulation. Engine patches are open (GPL-2.0) at [mf9593/qemu-henge](https://github.com/mf9593/qemu-henge).
+AuroraVM builds on Qodroid and Podroid with QEMU 11 and HengE's ARM64 dynamic translation. The project includes source code, build recipes, and device test results for CPU scheduling, NVMe storage, desktop display, and experimental GPU acceleration.
 
 [![License: GPL v2](https://img.shields.io/badge/license-GPLv2-blue?style=flat-square)](LICENSE)
 ![Android 8+](https://img.shields.io/badge/Android-8%2B-3DDC84?style=flat-square&logo=android&logoColor=white)
 ![arm64](https://img.shields.io/badge/arch-arm64-orange?style=flat-square)
 ![No root](https://img.shields.io/badge/root-not%20required-22c55e?style=flat-square)
 
-[**Download APK**](https://github.com/mf9593/Qodroid/releases/latest) · [**Website**](https://mf9593.github.io/Qodroid/) · [**Documentation**](https://mf9593.github.io/Qodroid/docs/guide/) · [**Upstream Podroid**](https://github.com/ExTV/Podroid)
+[**Build from source**](#build-from-source) · [**Device tests**](#auroravm-on-a-meizu-21) · [**QEMU patches**](build-tools/aurorajit/) · [**Release channels**](docs/RELEASE_CHANNELS.md)
 
 </div>
 
 ## AuroraVM on a Meizu 21
 
-Windows 11 ARM64 running with Neptune GPU acceleration. The screenshots compare the lock screen before and after the rendering fix and show Task Manager after the fix.
+Windows 11 ARM64 running on a Meizu 21 with Adreno 750. The experimental Neptune build uses DXVK and Turnip to render on the phone's GPU. After the lock-screen rendering fix, three independent readback runs each recorded zero errors across 184,320 pixels inside the test rectangles.
 
 | Before | After |
 | --- | --- |
@@ -33,7 +29,7 @@ Windows 11 ARM64 running with Neptune GPU acceleration. The screenshots compare 
 
 ![Windows 11 ARM64 Task Manager showing QEMU NVMe and VirtIO GPU](docs/benchmarks/neptune-turnip-taskmgr.png)
 
-[GPU test report](docs/benchmarks/2026-12-29-neptune-turnip-mask.md) · [QEMU source pin, Henge submodule, and build instructions](docs/AURORAVM_DEVELOPMENT.md#build-separately) · [AuroraVM QEMU patches](build-tools/aurorajit/)
+[Lock-screen fix report](docs/benchmarks/2026-12-29-neptune-turnip-mask.md) · [Neptune and Venus device tests](docs/benchmarks/2026-12-28-venus-win11.md) · [CPU benchmarks](docs/benchmarks/2026-12-27-cpu-performance-r0047.md)
 
 ## Screenshots
 
@@ -60,20 +56,14 @@ Windows 11 ARM64 running with Neptune GPU acceleration. The screenshots compare 
   </tr>
 </table>
 
-<sub>Screenshots show the Chinese UI; English is available in the app.</sub>
-
-## What is this?
-
-Qodroid is a full virtual machine that runs on your Android phone — not a chroot, and not proot.
-
-It is based on [ExTV/Podroid](https://github.com/ExTV/Podroid) (GPL v2, package `com.pxkf.qodroid`) and runs Alpine Linux with its own kernel on arm64 phones. Podman / Docker / LXC behave just like they do on a server, and you can boot Windows 11 ARM64 (or an x86_64 image) from your own disk. A built-in terminal, X11 / VNC desktop viewer, and container management are ready out of the box.
+<sub>Earlier Qodroid interface in Chinese. English is available in the app.</sub>
 
 ## Features
 
 - **A real Linux VM**: Alpine Linux with a custom kernel, `apk` package management, and persistent system and data.
 - **Windows VM**: boot Windows 11 ARM64 (or an x86_64 image) from your own disk with UEFI firmware, virtio storage, and the built-in VNC desktop viewer.
-- **Near-native henge acceleration (default)**: guest ARM64 code is translated 1:1 and executed directly on the host cores — no root, no `/dev/kvm`, any ARM64 device. ~40–50% of native single-core and ~50% at 4 threads (sysbench, 4 vCPU / 4 GB guest).
-- **Three engines**: henge (default), QEMU TCG (compatibility mode), and AVF hardware acceleration on devices that ship pKVM.
+- **ARM64 acceleration.** HengE dynamically translates ARM64 guest code for execution on the phone's CPU. QEMU TCG provides a compatibility mode. Devices with pKVM can also use AVF for supported guests.
+- **Experimental Windows GPU acceleration.** The Neptune build presents the guest desktop through VirtIO GPU and loopback VNC. Device testing used a Meizu 21, Adreno 750, and UTM's Windows ARM64 guest driver.
 - **Built-in terminal**: full xterm-256color, 100+ color themes and a range of monospace fonts, live resize, and a complete shortcut bar.
 - **X11 / VNC desktop**: view Linux GUI apps inside the app with touch, trackpad, keyboard, mouse, and audio.
 - **Containers out of the box**: Podman, Docker, and LXC are pre-installed; if podman is empty, Qodroid can fall back to docker automatically.
@@ -82,7 +72,9 @@ It is based on [ExTV/Podroid](https://github.com/ExTV/Podroid) (GPL v2, package 
 - **Bilingual with offline docs**: built-in user guide, FAQ, and the full GPL v2 text, readable without a network connection.
 - **No root**: works on arm64 devices running Android 8+, with no bootloader unlock or custom recovery.
 
-> **⚠️ The built-in Alpine Linux is no longer bundled in the APK as of 2.0.3** (the payload was ~275MB; removing it shrank the APK from ~327MB to ~47MB). From 2.0.3 on, import an Alpine image via **Settings → Linux import**. For the built-in Alpine direct-boot, download the **[v2.0.2](https://github.com/mf9593/Qodroid/releases/tag/v2.0.2)** APK — the last release that shipped Alpine in-app.
+> Load your Alpine image under **Settings → Linux import**.
+
+## Upstream Qodroid release history
 
 <details>
 <summary><b>What's new in Qodroid 2.0.3</b></summary>
@@ -143,10 +135,9 @@ It is based on [ExTV/Podroid](https://github.com/ExTV/Podroid) (GPL v2, package 
 
 ## Quick start
 
-1. Download the latest APK from [Releases](https://github.com/mf9593/Qodroid/releases/latest).
-2. Install and open Qodroid; on first install, allow installation from unknown sources.
-3. Choose **Linux** or **Windows**, then tap **Start VM**.
-4. Wait for the status to become **Ready**, then open the terminal.
+1. [Build the AuroraVM debug APK](#build-from-source) and install it on your phone.
+2. Choose **Linux** or **Windows** and configure your guest image.
+3. Tap **Start VM**, then open the terminal or desktop viewer.
 
 > **Default credentials**: Linux user `root`, password `qodroid`, SSH port `9922`. After changing the password, use the new one for the terminal and SSH.
 
@@ -165,7 +156,7 @@ ssh root@<phone-ip> -p 9922
 
 ## Windows VM
 
-- Boot your own x86 disk image with q35 + OVMF/UEFI firmware.
+- Boot your own Windows image. ARM64 guests use `virt` with AAVMF/UEFI. x86_64 guests use `q35` with OVMF/UEFI.
 - USB absolute pointing is enabled by default, so the cursor no longer drifts on touchscreens.
 - The desktop is shown in the built-in VNC viewer; VNC listens only on localhost by default, and can be exposed to the LAN when needed.
 - The bottom shortcut bar includes `DEL` / `ENTER` / `WIN` / `F1`–`F12`.
@@ -173,19 +164,20 @@ ssh root@<phone-ip> -p 9922
 
 > `ping` failing is normal: QEMU slirp does not forward ICMP. Open a web page to check connectivity instead.
 
-## Build
+## Build from source
 
-Requires Docker, JDK, and the Android SDK / NDK.
+Use x86_64 Linux or WSL 2 to fetch the pinned QEMU source and cross-compile the Android ARM64 engine.
 
 ```sh
-git clone https://github.com/mf9593/Qodroid.git
-cd Qodroid
-
-./build-all.sh all     # kernel, rootfs, QEMU, and APK
-./build-all.sh test    # run tests
+git clone --branch test --recurse-submodules https://github.com/qmdq/AuroraVM.git
+git clone --depth 1 --branch v11.1.3 --recurse-submodules https://github.com/qemu/qemu.git qemu-upstream
+cd AuroraVM
+bash build-tools/build-wsl-native.sh --setup
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for per-component builds and toolchain details.
+With the Android SDK, required native libraries, and runtime assets in place, run `./gradlew -PauroraLab=true :app:assembleDebug`. On Windows, use `gradlew.bat`. The APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
+
+[Engine build details](docs/AURORAVM_DEVELOPMENT.md#build-separately) · [Android runtime assets](docs/PC_BUILD_WINDOWS.md) · [Neptune build and test notes](docs/benchmarks/2026-12-28-venus-win11.md#复现)
 
 ## Project layout
 
@@ -195,14 +187,16 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for per-component builds and toolchain de
 | `terminal-emulator/` | Terminal emulator engine |
 | `terminal-view/` | Terminal view component |
 | `build-rootfs/` | Alpine rootfs build scripts |
-| `build-tools/` | Build helper tools |
+| `qemu-henge/` | Pinned HengE build recipes and upstream patches |
+| `build-tools/aurorajit/` | AuroraVM patches for QEMU |
+| `tests/aurorajit/` | Engine benchmarks and device test tools |
 | `docs/`, `img/` | Documentation and screenshots |
 
 ## Docs and support
 
 - In the app: **About → User guide** (bilingual and readable offline)
-- Online: [Documentation](https://mf9593.github.io/Qodroid/docs/guide/)
-- Bug reports: [GitHub Issues](https://github.com/mf9593/Qodroid/issues)
+- Upstream documentation: [Qodroid user guide](https://mf9593.github.io/Qodroid/docs/guide/)
+- Bug reports: [AuroraVM GitHub Issues](https://github.com/qmdq/AuroraVM/issues)
 
 ## Contributing
 
@@ -223,7 +217,7 @@ Full list in [CREDITS.md](CREDITS.md).
 
 ## License
 
-[GPL v2](LICENSE). Qodroid is based on [ExTV/Podroid](https://github.com/ExTV/Podroid); copyright belongs to the original authors and contributors. If this project is useful to you, a Star helps other people find it.
+[GPL v2](LICENSE). AuroraVM builds on [Qodroid](https://github.com/mf9593/Qodroid) and [Podroid](https://github.com/ExTV/Podroid). HengE comes from [qemu-henge](https://github.com/mf9593/qemu-henge). Each component retains its original copyright and license.
 
 ---
 
