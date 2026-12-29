@@ -1,0 +1,51 @@
+--- a/accel/henge/engine/core/machine.h
++++ b/accel/henge/engine/core/machine.h
+@@ -280,4 +280,5 @@
+     int nram;
+     HvRam *main_ram;     /* the largest region: guest RAM */
++    HvRam *walk_ram;
+     HvMmio mmio[HV_MAX_MMIO];
+     int nmmio;
+--- a/accel/henge/engine/core/machine.c
++++ b/accel/henge/engine/core/machine.c
+@@ -410,3 +410,18 @@
+     if (!m->main_ram || size > m->main_ram->size) m->main_ram = r;
++    /* Recheck after slot reuse. Earlier overlapping mappings win in ram_of.
++       Retired slots have size zero and cannot match a descriptor. */
++    const char *walk = getenv("HV_WALK_RAM");
++    HvRam *candidate = m->main_ram;
++    m->walk_ram = NULL;
++    if (walk && !strcmp(walk, "1") && candidate->size) {
++        m->walk_ram = candidate;
++        for (HvRam *prev = m->ram; prev < candidate; prev++) {
++            if (prev->size && (candidate->pa - prev->pa < prev->size ||
++                               prev->pa - candidate->pa < candidate->size)) {
++                m->walk_ram = NULL;
++                break;
++            }
++        }
++    }
+     /* HV_FM_WIN: the linear map (PAGE_OFFSET + RAM) is one contiguous host
+        mapping, so each CPU gets its high word and addend for the fast path. */
+--- a/accel/henge/engine/core/mmu.c
++++ b/accel/henge/engine/core/mmu.c
+@@ -100,3 +100,7 @@
+     int ap_table = 0, pxn_table = 0, uxn_table = 0;
++    HvRam *ram = cpu->m->walk_ram;
++    uint64_t limit = ram && ram->size >= 8 ? ram->size - 7 : 0;
++    uint64_t origin = limit ? ram->pa : 0;
++    const uint8_t *host = limit ? ram->host : NULL;
+ 
+     for (;; level++) {
+@@ -110,5 +114,9 @@
+         uint64_t desc;
+-        if (read_desc(cpu->m, base + idx * 8, &desc) != 0) {
++        uint64_t pa = base + idx * 8;
++        if (pa - origin < limit) {
++            desc = __atomic_load_n((const uint64_t *)(const void *)(host + (pa - origin)),
++                                   __ATOMIC_RELAXED);
++        } else if (read_desc(cpu->m, pa, &desc) != 0) {
+             out->fsc = 0x14 + level; /* synchronous external abort on a table walk */
+             out->s1ptw = 1;
+             return;
+
