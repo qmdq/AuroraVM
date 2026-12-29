@@ -1,0 +1,34 @@
+diff --git a/hw/display/virtio-gpu-rutabaga.c b/hw/display/virtio-gpu-rutabaga.c
+--- a/hw/display/virtio-gpu-rutabaga.c
++++ b/hw/display/virtio-gpu-rutabaga.c
+@@ -1023,7 +1023,11 @@
+     trace_virtio_gpu_fence_ctrl(cmd->cmd_hdr.fence_id, cmd->cmd_hdr.type);
+ 
+     result = rutabaga_create_fence(vr->rutabaga, &fence);
+-    CHECK(!result, cmd);
++    if (result) {
++        error_report("rutabaga fence creation failed for context %u ring %u: %d",
++                     fence.ctx_id, fence.ring_idx, result);
++        virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_ERR_UNSPEC);
++    }
+ }
+ 
+ static void
+@@ -1049,7 +1053,8 @@
+         }
+ 
+         if (signaled_ctx_specific &&
+-           (cmd->cmd_hdr.ring_idx != fence_data.ring_idx)) {
++            (cmd->cmd_hdr.ctx_id != fence_data.ctx_id ||
++             cmd->cmd_hdr.ring_idx != fence_data.ring_idx)) {
+             continue;
+         }
+ 
+@@ -1061,6 +1066,7 @@
+         virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
+         QTAILQ_REMOVE(&g->fenceq, cmd, next);
+         g_free(cmd);
++        g->inflight--;
+     }
+ 
+     g_free(data);
