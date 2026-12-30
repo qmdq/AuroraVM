@@ -8,14 +8,14 @@
 
 **Run Windows 11 ARM64 and Linux virtual machines on ARM64 Android phones without root.**
 
-AuroraVM builds on Qodroid and Podroid. QEMU and HengE dynamically translate ARM64 guest code for the phone's CPU. Bring your own system image and use the in-app desktop viewer or terminal to control the guest.
+AuroraVM is developed on top of **HengE** ARM64 dynamic translation. It maintains and cross-compiles its own Android ARM64 engine based on QEMU 11.1.3. The Android app builds on Qodroid and Podroid. Bring your own system image and use the in-app desktop viewer or terminal to control the guest.
 
 [![License: GPL v2](https://img.shields.io/badge/license-GPLv2-blue?style=flat-square)](LICENSE)
 ![Android 8+](https://img.shields.io/badge/Android-8%2B-3DDC84?style=flat-square&logo=android&logoColor=white)
 ![arm64](https://img.shields.io/badge/arch-arm64-orange?style=flat-square)
 ![No root](https://img.shields.io/badge/root-not%20required-22c55e?style=flat-square)
 
-[**Running on a phone**](#running-on-a-meizu-21) · [**QEMU optimizations**](#qemu-optimizations-and-measurements) · [**Build AuroraVM from source**](https://github.com/qmdq/AuroraVM/blob/test/README.en.md#build-from-source) · [**Experimental branch**](https://github.com/qmdq/AuroraVM/tree/test) · [**Upstream user guide**](https://mf9593.github.io/Qodroid/docs/guide/)
+[**Running on a phone**](#running-on-a-meizu-21) · [**AuroraVM additions**](#auroravm-additions) · [**QEMU optimizations**](#qemu-optimizations-and-measurements) · [**AuroraVM QEMU patches**](https://github.com/qmdq/AuroraVM/tree/test/build-tools/aurorajit) · [**Build from source**](https://github.com/qmdq/AuroraVM/blob/test/README.en.md#build-from-source)
 
 </div>
 
@@ -34,9 +34,20 @@ These screenshots show Windows 11 ARM64 running on a Meizu 21. Task Manager show
 
 [Display validation report](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/2026-12-29-neptune-turnip-mask.md) · [ARM64 Windows lab image and TPM 2.0](https://github.com/qmdq/AuroraVM/blob/test/tests/aurorajit/windows/README.md)
 
+## AuroraVM additions
+
+- **CPU performance controls.** HengE supports adjustable JIT cache sizes and performance profiles based on Android ADPF. The status screen shows per-vCPU utilization, translation blocks, and cache statistics. [Settings and validation](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/2026-12-27-cpu-performance-r0047.md)
+- **Windows ARM64 storage.** Boot through UEFI with NVMe and a QCOW2 or RAW disk. The HengE NVMe configuration can use one, two, or four I/O workers. [NVMe configuration](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/2026-12-27-nvme-block-workers.md)
+- **Experimental GPU acceleration.** Neptune can pair with UTM's Windows ARM64 VirtIO GPU driver and display the desktop through the in-app VNC viewer. [GPU device test and setup](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/2026-12-28-venus-win11.md)
+- **Optional software TPM 2.0.** The Windows ARM64 lab profile supports swtpm with QEMU TPM TIS and persists the TPM state across restarts. [Setup and backup](https://github.com/qmdq/AuroraVM/blob/test/tests/aurorajit/windows/README.md#启用-tpm-20)
+
+**Current limitation.** RAM-disk acceleration is currently unavailable. The storage measurements below use QCOW2 and RAW files.
+
 ## QEMU optimizations and measurements
 
-AuroraVM's experimental branch builds on QEMU 11.1.3 with changes to HengE ARM64 translation, NVMe block I/O, and desktop display. The following results come from separate comparisons on a Meizu 21.
+AuroraVM applies its own patches to pinned QEMU and HengE sources, then cross-compiles the Android ARM64 engine. The patches and build script are on GitHub's `test` branch. [AuroraVM QEMU patches](https://github.com/qmdq/AuroraVM/tree/test/build-tools/aurorajit) · [Native build script](https://github.com/qmdq/AuroraVM/blob/test/build-tools/build-wsl-native.sh) · [Upstream HengE](https://github.com/mf9593/qemu-henge)
+
+The following results come from separate comparisons on a Meizu 21. QD1 and QD32 allow up to one and 32 I/O requests in flight, respectively.
 
 - **CPU and JIT.** Moving diagnostic lookups out of hot paths reduces translation block dispatch overhead. In the r0047 versus r0045 compute benchmark, throughput rose **8.0%** with 4 vCPUs and fell **12.6%** with 6 vCPUs. An optional JIT code publication mode reduced the eight-instruction-word microbenchmark from **765 to 404 ns/op**. The mode is off by default. [CPU comparison](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/2026-12-27-cpu-performance-r0047.md) · [JIT code publication](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/windows-arm64-desktop-latency.md)
 - **Small NVMe reads.** Nonblocking reads can skip a worker round trip on a host page cache hit. In a three-run WinPE comparison of warm-cache 4 KiB QD1 reads, median throughput rose from **6.40 to 8.67 MiB/s**, and median read P99 fell from **1.54 to 0.72 ms**. A separate RAW comparison over already allocated blocks gave results close to the QCOW2 QD1 baseline. [Random I/O comparison](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/2026-12-26-random-4k.md) · [RAW comparison](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/2026-12-26-disk-io-round2.md#5-夹具修正与-raw)

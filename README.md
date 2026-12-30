@@ -8,14 +8,14 @@
 
 **在 ARM64 Android 手机上运行 Windows 11 ARM64 和 Linux 虚拟机，无需 root。**
 
-AuroraVM 基于 Qodroid 和 Podroid，使用 QEMU 和 HengE 将 ARM64 客机代码动态翻译后交给手机 CPU 执行。可导入自己的系统镜像，在应用内通过桌面查看器或终端操作虚拟机。
+AuroraVM 基于 **HengE** 的 ARM64 动态翻译开发。项目以 QEMU 11.1.3 为基础维护并交叉编译自己的 Android ARM64 引擎，Android 前端源自 Qodroid 和 Podroid。可导入自己的系统镜像，通过应用内的桌面查看器或终端操作虚拟机。
 
 [![License: GPL v2](https://img.shields.io/badge/license-GPLv2-blue?style=flat-square)](LICENSE)
 ![Android 8+](https://img.shields.io/badge/Android-8%2B-3DDC84?style=flat-square&logo=android&logoColor=white)
 ![arm64](https://img.shields.io/badge/arch-arm64-orange?style=flat-square)
 ![No root](https://img.shields.io/badge/root-not%20required-22c55e?style=flat-square)
 
-[**真机运行**](#真机运行) · [**QEMU 优化**](#qemu-优化与实测) · [**AuroraVM 从源码构建**](https://github.com/qmdq/AuroraVM/blob/test/README.md#从源码构建) · [**实验分支**](https://github.com/qmdq/AuroraVM/tree/test) · [**上游使用指南（英文）**](https://mf9593.github.io/Qodroid/docs/guide/)
+[**真机运行**](#真机运行) · [**新增功能**](#auroravm-新增功能) · [**QEMU 优化**](#qemu-优化与实测) · [**AuroraVM QEMU 补丁源码**](https://github.com/qmdq/AuroraVM/tree/test/build-tools/aurorajit) · [**从源码构建**](https://github.com/qmdq/AuroraVM/blob/test/README.md#从源码构建)
 
 </div>
 
@@ -34,9 +34,20 @@ AuroraVM 基于 Qodroid 和 Podroid，使用 QEMU 和 HengE 将 ARM64 客机代�
 
 [显示验证记录](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/2026-12-29-neptune-turnip-mask.md) · [ARM64 Windows 实验盘和 TPM 2.0](https://github.com/qmdq/AuroraVM/blob/test/tests/aurorajit/windows/README.md)
 
+## AuroraVM 新增功能
+
+- **CPU 性能控制**。HengE 支持可调的 JIT 缓存和基于 Android ADPF 的性能模式。状态页提供逐 vCPU 利用率、翻译块和缓存统计。 [设置与验证](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/2026-12-27-cpu-performance-r0047.md)
+- **Windows ARM64 存储**。通过 UEFI 和 NVMe 启动，可使用 QCOW2 或 RAW 磁盘镜像。HengE 的 NVMe 配置可选择 1、2 或 4 个 I/O 工作线程。 [NVMe 配置](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/2026-12-27-nvme-block-workers.md)
+- **实验性 GPU 加速**。Neptune 配合 Windows ARM64 的 UTM VirtIO GPU 驱动，通过应用内的 VNC 查看桌面。 [GPU 实测与配置](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/2026-12-28-venus-win11.md)
+- **可选软件 TPM 2.0**。Windows ARM64 实验配置可使用 swtpm 和 QEMU TPM TIS，TPM 状态跨重启保存。 [启用与备份](https://github.com/qmdq/AuroraVM/blob/test/tests/aurorajit/windows/README.md#启用-tpm-20)
+
+**当前限制**。RAM 磁盘加速目前不可用。下文的磁盘实测使用 QCOW2 和 RAW 文件镜像。
+
 ## QEMU 优化与实测
 
-AuroraVM 的实验分支在 QEMU 11.1.3 上改进了 HengE 的 ARM64 翻译、NVMe 块 I/O 和桌面显示。以下数据来自魅族 21 上各自独立的对照。
+AuroraVM 在固定版本的 QEMU 与 HengE 源码上应用自己的补丁，再交叉编译 Android ARM64 引擎。构建脚本和补丁都在 GitHub 的 `test` 分支。 [AuroraVM QEMU 补丁](https://github.com/qmdq/AuroraVM/tree/test/build-tools/aurorajit) · [原生构建脚本](https://github.com/qmdq/AuroraVM/blob/test/build-tools/build-wsl-native.sh) · [HengE 上游](https://github.com/mf9593/qemu-henge)
+
+以下是魅族 21 上的独立对照。QD1 和 QD32 分别表示最多有 1 个和 32 个 I/O 请求在途。
 
 - **CPU 与 JIT**。移出热路径中的诊断查询，减少翻译块分派开销。r0047 对比 r0045，4 vCPU 并行计算吞吐提高 **8.0%**，6 vCPU 同一夹具下降 **12.6%**。可选的 JIT 发布优化在 8 个指令字微基准中将耗时从 **765 降到 404 ns/op**，该实验默认关闭。 [CPU 对照](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/2026-12-27-cpu-performance-r0047.md) · [JIT 发布对照](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/windows-arm64-desktop-latency.md)
 - **NVMe 小块读**。宿主页缓存命中时，非阻塞读取可以省去线程池往返。WinPE 的缓存热 4 KiB QD1 三轮中位数中，读吞吐从 **6.40 增至 8.67 MiB/s**，读 P99 从 **1.54 降到 0.72 ms**。已分配区域的 RAW 对照与 QCOW2 的 QD1 基线相近。 [随机读写对照](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/2026-12-26-random-4k.md) · [RAW 对照](https://github.com/qmdq/AuroraVM/blob/test/docs/benchmarks/2026-12-26-disk-io-round2.md#5-夹具修正与-raw)
