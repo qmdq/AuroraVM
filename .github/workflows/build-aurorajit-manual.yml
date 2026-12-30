@@ -1,0 +1,14 @@
+name: Build AuroraJIT APK manually
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    uses: qmdq/AuroraVM/.github/workflows/aurorajit-apk.yml@test
+    with:
+      source_ref: refs/heads/test
+    secrets:
+      AURORA_DEBUG_KEYSTORE_BASE64: ${{ secrets.AURORA_DEBUG_KEYSTORE_BASE64 }}

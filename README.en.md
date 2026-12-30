@@ -15,7 +15,7 @@ AuroraVM is developed on top of **HengE** ARM64 dynamic translation. It maintain
 ![arm64](https://img.shields.io/badge/arch-arm64-orange?style=flat-square)
 ![No root](https://img.shields.io/badge/root-not%20required-22c55e?style=flat-square)
 
-[**Running on a phone**](#running-on-a-meizu-21) · [**AuroraVM additions**](#auroravm-additions) · [**QEMU optimizations**](#qemu-optimizations-and-measurements) · [**AuroraVM QEMU patches**](https://github.com/qmdq/AuroraVM/tree/test/build-tools/aurorajit) · [**Build from source**](https://github.com/qmdq/AuroraVM/blob/test/README.en.md#build-from-source)
+[**Running on a phone**](#running-on-a-meizu-21) · [**AuroraVM additions**](#auroravm-additions) · [**QEMU optimizations**](#qemu-optimizations-and-measurements) · [**AuroraVM QEMU patches**](https://github.com/qmdq/AuroraVM/tree/test/build-tools/aurorajit) · [**Automated builds**](https://github.com/qmdq/AuroraVM/actions) · [**Build from source**](https://github.com/qmdq/AuroraVM/blob/test/README.en.md#build-from-source)
 
 </div>
 

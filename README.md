@@ -15,7 +15,7 @@ AuroraVM 基于 **HengE** 的 ARM64 动态翻译开发。项目以 QEMU 11.1.3 �
 ![arm64](https://img.shields.io/badge/arch-arm64-orange?style=flat-square)
 ![No root](https://img.shields.io/badge/root-not%20required-22c55e?style=flat-square)
 
-[**真机运行**](#真机运行) · [**新增功能**](#auroravm-新增功能) · [**QEMU 优化**](#qemu-优化与实测) · [**AuroraVM QEMU 补丁源码**](https://github.com/qmdq/AuroraVM/tree/test/build-tools/aurorajit) · [**从源码构建**](https://github.com/qmdq/AuroraVM/blob/test/README.md#从源码构建)
+[**真机运行**](#真机运行) · [**新增功能**](#auroravm-新增功能) · [**QEMU 优化**](#qemu-优化与实测) · [**AuroraVM QEMU 补丁源码**](https://github.com/qmdq/AuroraVM/tree/test/build-tools/aurorajit) · [**自动构建**](https://github.com/qmdq/AuroraVM/actions) · [**从源码构建**](https://github.com/qmdq/AuroraVM/blob/test/README.md#从源码构建)
 
 </div>
 
