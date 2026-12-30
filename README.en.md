@@ -166,6 +166,8 @@ ssh root@<phone-ip> -p 9922
 
 ## Build from source
 
+Build-related pushes to `test` or `stable` trigger GitHub Actions to compile AuroraVM's QEMU and software TPM 2.0, run unit tests, and upload an ARM64 debug APK. Download the APK and its SHA-256 from **Artifacts** on a successful run. [Automated builds](https://github.com/qmdq/AuroraVM/actions) · [Release channels and signing](docs/RELEASE_CHANNELS.md)
+
 Use x86_64 Linux or WSL 2 to fetch the pinned QEMU source and cross-compile the Android ARM64 engine.
 
 ```sh
@@ -175,7 +177,7 @@ cd AuroraVM
 bash build-tools/build-wsl-native.sh --setup
 ```
 
-With the Android SDK, required native libraries, and runtime assets in place, run `./gradlew -PauroraLab=true :app:assembleDebug`. On Windows, use `gradlew.bat`. The APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
+With the Android SDK, required native libraries, and runtime assets in place, run `bash ./gradlew -PauroraLab=true :app:assembleDebug`. On Windows, use `gradlew.bat`. The APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
 
 [Engine build details](docs/AURORAVM_DEVELOPMENT.md#build-separately) · [Android runtime assets](docs/PC_BUILD_WINDOWS.md) · [Neptune build and test notes](docs/benchmarks/2026-12-28-venus-win11.md#复现)
 

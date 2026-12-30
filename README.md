@@ -269,6 +269,8 @@ Windows              → cortex-a76
 
 ## 从源码构建
 
+向 `test` 或 `stable` 推送构建相关变更时，GitHub Actions 会从源码编译 AuroraVM 的 QEMU 和软件 TPM 2.0，运行单元测试并上传 ARM64 调试 APK。在一次成功运行的 **Artifacts** 中可下载 APK 和 SHA-256。[自动构建](https://github.com/qmdq/AuroraVM/actions) · [版本渠道与签名](docs/RELEASE_CHANNELS.md)
+
 在 x86_64 Linux 或 WSL 2 中准备固定版本的 QEMU 源码，并交叉编译 Android ARM64 引擎。
 
 ```sh
@@ -278,7 +280,7 @@ cd AuroraVM
 bash build-tools/build-wsl-native.sh --setup
 ```
 
-准备好 Android SDK、所需原生库和运行时资源后，执行 `./gradlew -PauroraLab=true :app:assembleDebug`。Windows 下可使用 `gradlew.bat`。APK 位于 `app/build/outputs/apk/debug/app-debug.apk`。
+准备好 Android SDK、所需原生库和运行时资源后，执行 `bash ./gradlew -PauroraLab=true :app:assembleDebug`。Windows 下可使用 `gradlew.bat`。APK 位于 `app/build/outputs/apk/debug/app-debug.apk`。
 
 [引擎构建详情](docs/AURORAVM_DEVELOPMENT.md#build-separately) · [Android 运行时载荷](docs/PC_BUILD_WINDOWS.md) · [Neptune 实验版构建](docs/benchmarks/2026-12-28-venus-win11.md#复现)
 

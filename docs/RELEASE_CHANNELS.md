@@ -12,6 +12,21 @@ Both branches keep the same applicationId and versionCode, so a test APK
 installs over a stable one with `adb install -r` (and back again) without
 `-d`, and the VM disks and settings are preserved.
 
+## GitHub Actions
+
+Build-related changes pushed to a branch that carries the APK workflow
+trigger an Android ARM64 lab build. From the default branch, **Build AuroraJIT
+APK manually** builds the current `test` branch. A successful run publishes
+the APK, SHA-256, and source commit in its artifacts for 14 days.
+
+The workflow builds the patched QEMU and packages software TPM 2.0. The
+Neptune lab renderer has its own native build recipe.
+
+The runner uses a debug key by default. Overwrite installation requires the
+same signing key as the installed APK. For consistent signing across runs,
+the repository can set `AURORA_DEBUG_KEYSTORE_BASE64` to the Base64-encoded
+Android debug keystore used for the AuroraJIT package. [Actions](https://github.com/qmdq/AuroraVM/actions)
+
 ## Rules
 
 - `auroraChannel` / `auroraEngineRev` in `app/build.gradle.kts` and the set of
